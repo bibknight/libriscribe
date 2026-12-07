@@ -14,8 +14,9 @@ from libriscribe.narrative.graph_builder import NarrativeGraphBuilder
 from libriscribe.narrative.invariant_checker import InvariantChecker
 from libriscribe.narrative.models import NarrativeFact, NarrativeGraph
 from libriscribe.utils import prompts_context as prompts
-from libriscribe.utils.file_utils import read_markdown_file, write_markdown_file
+from libriscribe.utils.file_utils import read_markdown_file
 from libriscribe.utils.llm_client import LLMClient
+from libriscribe.utils.manuscript_integrity import generate_manuscript, save_manuscript, scene_numbers, validate_manuscript
 from libriscribe.utils.prompts_context import format_style_profile_block
 
 console = Console()
@@ -124,7 +125,7 @@ class ChapterWriterAgent(Agent):
             if output_path is None:
                 _dir: Path = project_dir if project_dir is not None else Path(".")
                 output_path = str(_dir / f"chapter_{chapter_number}.md")
-            write_markdown_file(output_path, chapter_content)
+            save_manuscript(output_path, chapter_content)
 
             console.print(f"[green]Chapter {chapter_number} done ({len(ordered_scenes)} scenes).[/green]")
 
@@ -144,6 +145,7 @@ class ChapterWriterAgent(Agent):
         except Exception as e:
             self.logger.exception("Error writing chapter %d: %s", chapter_number, e)
             console.print(f"[red]ERROR: Failed to write chapter {chapter_number}. See log for details.[/red]")
+            raise
 
     # ------------------------------------------------------------------
     # Option A: Preventive style injection from prior chapter quality report
@@ -294,11 +296,11 @@ class ChapterWriterAgent(Agent):
 
         scene_prompt += f"\n\nIMPORTANT: Begin the scene with the title: **{scene_title}**"
 
-        scene_content = self.llm_client.generate_content(scene_prompt, max_tokens=2000)
-        if not scene_content:
-            self.logger.warning("Empty scene content for ch%d scene %d.", chapter_number, scene.scene_number)
-            scene_content = f"[Scene {scene.scene_number} content unavailable]"
-        elif not scene_content.startswith(f"**{scene_title}**") and not scene_content.startswith(f"# {scene_title}"):
+        scene_content = generate_manuscript(
+            self.llm_client.generate_content, scene_prompt,
+            scene_number=scene.scene_number, max_tokens=2000,
+        )
+        if not scene_numbers(scene_content):
             scene_content = f"**{scene_title}**\n\n{scene_content}"
 
         # Option B: reactive quality check and rewrite
@@ -308,7 +310,7 @@ class ChapterWriterAgent(Agent):
             scene_number=scene.scene_number,
         )
 
-        return scene_content
+        return validate_manuscript(scene_content, expected_scenes=[scene.scene_number])
 
     def _maybe_rewrite_scene(
         self, scene_content: str, chapter_number: int, scene_number: int
@@ -358,7 +360,10 @@ class ChapterWriterAgent(Agent):
         )
 
         try:
-            rewritten = self.llm_client.generate_content(rewrite_prompt, max_tokens=2000)
+            rewritten = generate_manuscript(
+                self.llm_client.generate_content, rewrite_prompt,
+                expected_scenes=[scene_number], max_tokens=2000,
+            )
         except Exception:
             self.logger.exception("Rewrite LLM call failed for %s; keeping original.", label)
             return scene_content

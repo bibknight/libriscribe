@@ -388,6 +388,9 @@ class ProjectManagerAgent:
                 except Exception as e:
                     logger.exception(f"Error running agent {agent_name}: {e}")
                     print(f"ERROR: Agent {agent_name} failed. See log for details.")
+                    if agent_name in {"chapter_writer", "editor", "style_editor"}:
+                        self._mark_stage_failed("chapters", str(e))
+                        raise
             else:
                 print(
                     f"ERROR: Project data not initialized before running {agent_name}."

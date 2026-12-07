@@ -5,9 +5,10 @@ from pathlib import Path
 
 from libriscribe.agents.agent_base import Agent
 from libriscribe.utils import prompts_context as prompts
-from libriscribe.utils.file_utils import read_markdown_file, write_markdown_file
+from libriscribe.utils.file_utils import read_markdown_file
 from libriscribe.knowledge_base import ProjectKnowledgeBase
 from libriscribe.utils.llm_client import LLMClient
+from libriscribe.utils.manuscript_integrity import generate_manuscript, save_manuscript, scene_numbers
 from libriscribe.agents.content_reviewer import ContentReviewerAgent
 from libriscribe.utils.prompt_loader import PromptLoader
 # Add this import
@@ -36,13 +37,11 @@ class EditorAgent(Agent):
         chapter_path = f"chapter_{chapter_number}.md"
         try:
             if not project_knowledge_base.project_dir:
-                self.logger.error("project_dir not set on knowledge base.")
-                return
+                raise ValueError("project_dir not set on knowledge base.")
             chapter_path = str(Path(project_knowledge_base.project_dir) / f"chapter_{chapter_number}.md")
             chapter_content = read_markdown_file(chapter_path)
             if not chapter_content:
-                print(f"ERROR: Chapter file is empty: {chapter_path}")
-                return
+                raise ValueError(f"Chapter file is empty: {chapter_path}")
             chapter_title = self.extract_chapter_title(chapter_content)
 
             # Get the review results first
@@ -88,52 +87,17 @@ class EditorAgent(Agent):
                 prompt = quality_guidance + "\n\n" + prompt
             max_tokens = int(prompt_settings.get("max_tokens", 32000))
             temperature = float(prompt_settings.get("temperature", 0.7))
-            edited_response = self.llm_client.generate_content(
-                prompt,
-                max_tokens=max_tokens,
-                temperature=temperature,
+            revised_chapter = generate_manuscript(
+                self.llm_client.generate_content, prompt,
+                expected_scenes=scene_numbers(chapter_content),
+                max_tokens=max_tokens, temperature=temperature,
             )
-            # --- KEY FIX: Use extract_json_from_markdown and check for None ---
-            if "```" in edited_response:
-                start = edited_response.find("```") + 3
-                end = edited_response.rfind("```")
-                
-                # Skip the language identifier if present (e.g., ```markdown)
-                next_newline = edited_response.find("\n", start)
-                if next_newline < end and next_newline != -1:
-                    start = next_newline + 1
-                
-                revised_chapter = edited_response[start:end].strip()
-            else:
-                # If no code blocks, try to extract the content after a leading explanation
-                lines = edited_response.split("\n")
-                content_start = 0
-                for i, line in enumerate(lines):
-                    if line.startswith("#") or line.startswith("Chapter"):
-                        content_start = i
-                        break
-                
-                if content_start > 0:
-                    revised_chapter = "\n".join(lines[content_start:])
-                else:
-                    revised_chapter = edited_response
-                    
-                    
-            if revised_chapter:
-                 #--- FIX: Save as chapter_{chapter_number}_revised.md ---
-                revised_chapter_path = output_path or str(Path(project_knowledge_base.project_dir) / f"chapter_{chapter_number}_revised.md")
-                write_markdown_file(revised_chapter_path, revised_chapter)
-                console.print("[green]✅ Edited chapter saved![/green]")
-            else:
-                print("ERROR: Could not extract revised chapter from editor output.")
-                self.logger.error("Could not extract revised chapter content.")
-                # --- ADD THIS: Log the raw response for debugging ---
-                self.logger.error(f"Raw editor response: {edited_response}")
-
-
+            revised_chapter_path = output_path or str(Path(project_knowledge_base.project_dir) / f"chapter_{chapter_number}_revised.md")
+            save_manuscript(revised_chapter_path, revised_chapter)
+            console.print("[green]✅ Edited chapter saved![/green]")
         except Exception as e:
             self.logger.exception(f"Error editing chapter {chapter_path}: {e}")
-            print("ERROR: Failed to edit chapter. See log.")
+            raise
 
     def extract_scene_titles(self, chapter_content: str) -> list[str]:
         """Extracts scene title strings from chapter content."""
