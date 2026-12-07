@@ -710,7 +710,10 @@ class ProjectManagerAgent:
                 formatting_agent.execute(str(self.project_dir), original_output_path)
                 console.print("[green]📚 Original version formatted and saved![/green]")
             elif original_output_path.endswith(".pdf"):
-                prompt = prompts.FORMATTING_PROMPT.format(chapters=original_content)
+                prompt = prompts.FORMATTING_PROMPT.format(
+                    chapters=original_content,
+                    language=self.project_knowledge_base.language,
+                )
                 formatted_original = self.llm_client.generate_content(
                     prompt, max_tokens=32000
                 )
@@ -788,7 +791,10 @@ class ProjectManagerAgent:
                     f"[green]Revised version formatted and saved to: {output_path}[/green]"
                 )
             elif output_path.endswith(".pdf"):
-                prompt_revised = prompts.FORMATTING_PROMPT.format(chapters=revised_content)
+                prompt_revised = prompts.FORMATTING_PROMPT.format(
+                    chapters=revised_content,
+                    language=self.project_knowledge_base.language,
+                )
                 formatted_revised = self.llm_client.generate_content(
                     prompt_revised, max_tokens=32000
                 )
