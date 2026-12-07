@@ -1,14 +1,18 @@
 """Extracts narrative facts from chapter prose and maintains the persistent narrative graph."""
 from __future__ import annotations
 
-import json
+import hashlib
 import logging
 from pathlib import Path
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, StrictBool, StrictStr
 
 from libriscribe.knowledge_base import ProjectKnowledgeBase
 from libriscribe.narrative.models import NarrativeFact, NarrativeGraph
-from libriscribe.utils.file_utils import extract_json_from_markdown, read_markdown_file
+from libriscribe.utils.file_utils import extract_json_from_markdown
 from libriscribe.utils.llm_client import LLMClient
+from libriscribe.utils.manuscript_integrity import validate_manuscript
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +33,7 @@ For each fact produce a JSON object with these exact fields:
   "negated"       : boolean — true ONLY if this fact CANCELS a prior state \
 (e.g. "recovered from injury" negates a prior injury fact)
 
+List facts in narrative event order. Use the same entity name consistently. For a cancellation, repeat the exact predicate and value of the cancelled state. Do not treat rumors, hypotheses, dreams, or unconfirmed dialogue as established events.
 Return ONLY a JSON array of these objects, with no other text.
 
 Chapter {chapter_number} prose:
@@ -38,15 +43,60 @@ Chapter {chapter_number} prose:
 """
 
 
-class NarrativeGraphBuilder:
-    """Builds and updates the narrative fact graph from chapter prose."""
+class NarrativeExtractionError(RuntimeError):
+    """Required extraction did not complete; existing facts are not verified."""
 
-    def __init__(
-        self,
-        llm_client: LLMClient,
-        project_dir: Path,
-        project_knowledge_base: ProjectKnowledgeBase,
-    ) -> None:
+
+class ExtractedFact(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    entity: StrictStr
+    entity_type: Literal["character", "object", "location", "event"]
+    predicate: StrictStr
+    value: StrictStr
+    evidence_quote: StrictStr
+    negated: StrictBool
+
+
+def chapter_source(project_dir: Path, chapter_number: int) -> tuple[str, str]:
+    """Read the same preferred chapter version as the manuscript exporter."""
+    original = project_dir / f"chapter_{chapter_number}.md"
+    revised = project_dir / f"chapter_{chapter_number}_revised.md"
+    path = revised if revised.exists() else original
+    path.resolve(strict=True).relative_to(project_dir.resolve())
+    prose = path.read_text(encoding="utf-8")
+    # Include original content in provenance so regenerating a draft invalidates
+    # its previous revision's extraction even when that revision still exists.
+    if original.is_file():
+        original.resolve(strict=True).relative_to(project_dir.resolve())
+    original_hash = hashlib.sha256(original.read_bytes()).hexdigest() if original.is_file() else "missing"
+    digest = hashlib.sha256(prose.encode("utf-8")).hexdigest()
+    return prose, f"{path.name}:{digest}:{original_hash}"
+
+
+def verified_graph(graph: NarrativeGraph, project_dir: Path, through_chapter: int) -> tuple[NarrativeGraph, list[int]]:
+    """Exclude unverified/stale facts, including facts in legacy unversioned graphs."""
+    verified = set()
+    missing = []
+    for number in range(1, through_chapter + 1):
+        try:
+            _, source = chapter_source(project_dir, number)
+            valid = (graph.chapter_sources.get(number) == source
+                     and number not in graph.extraction_failures)
+        except (OSError, ValueError):
+            valid = False
+        if valid:
+            verified.add(number)
+        else:
+            missing.append(number)
+    snapshot = graph.model_copy(update={"facts": [f for f in graph.facts if f.chapter == 0 or f.chapter in verified]})
+    return snapshot, missing
+
+
+class NarrativeGraphBuilder:
+    """Replace a chapter's facts only after the whole response validates."""
+
+    def __init__(self, llm_client: LLMClient, project_dir: Path,
+                 project_knowledge_base: ProjectKnowledgeBase) -> None:
         self.llm_client = llm_client
         self.project_dir = project_dir
         self.project_knowledge_base = project_knowledge_base
@@ -55,85 +105,61 @@ class NarrativeGraphBuilder:
 
     def _load_graph(self) -> NarrativeGraph:
         if self._graph_path.exists():
-            try:
-                return NarrativeGraph.load(self._graph_path)
-            except Exception:
-                self.logger.exception("Could not load narrative graph; starting fresh.")
+            graph = NarrativeGraph.load(self._graph_path)
+            if graph.project_name != self.project_knowledge_base.project_name:
+                raise NarrativeExtractionError("Narrative graph belongs to another project.")
+            return graph
         return NarrativeGraph.empty(self.project_knowledge_base.project_name)
 
-    def _is_duplicate(self, graph: NarrativeGraph, fact: NarrativeFact) -> bool:
-        for existing in graph.facts:
-            if (
-                existing.entity.lower() == fact.entity.lower()
-                and existing.predicate.lower() == fact.predicate.lower()
-                and existing.value.lower() == fact.value.lower()
-            ):
-                return True
-        return False
-
     def extract_from_chapter(self, chapter_number: int) -> list[NarrativeFact]:
-        """Extract facts from chapter prose and persist them to the graph."""
-        chapter_path = self.project_dir / f"chapter_{chapter_number}.md"
-        prose = read_markdown_file(str(chapter_path))
-        if not prose.strip():
-            self.logger.warning(
-                "Chapter %d file empty or missing; skipping extraction.", chapter_number
-            )
-            return []
-
-        prompt = _EXTRACT_PROMPT.format(chapter_number=chapter_number, prose=prose)
-        raw = self.llm_client.generate_content_with_json_repair(prompt, max_tokens=2000)
-
-        parsed = extract_json_from_markdown(raw)
-        if parsed is None:
+        """Return a verified list (possibly empty), or raise; never silently skip."""
+        try:
+            graph = self._load_graph()
+        except Exception as exc:
+            raise NarrativeExtractionError("Existing graph unreadable; not overwritten.") from exc
+        try:
+            prose, source = chapter_source(self.project_dir, chapter_number)
+            validate_manuscript(prose)
+            raw = self.llm_client.generate_content_with_json_repair(
+                _EXTRACT_PROMPT.format(chapter_number=chapter_number, prose=prose), max_tokens=8000)
+            parsed = extract_json_from_markdown(raw) if isinstance(raw, str) else None
+            if not isinstance(parsed, list):
+                raise ValueError("Expected a JSON array of narrative facts.")
+            facts = []
+            last_state = {}
+            normalized_prose = " ".join(prose.split())
+            for item in parsed:
+                data = ExtractedFact.model_validate(item).model_dump()
+                for key in ("entity", "predicate", "value", "evidence_quote"):
+                    data[key] = data[key].strip()
+                    if not data[key]:
+                        raise ValueError(f"Empty narrative fact field: {key}")
+                quote = " ".join(data["evidence_quote"].split())
+                if len(quote.split()) > 60 or quote not in normalized_prose:
+                    raise ValueError("Evidence quote missing from chapter or exceeds 60 words.")
+                key = tuple(data[k].casefold() for k in ("entity_type", "entity", "predicate", "value"))
+                if last_state.get(key) == data["negated"]:
+                    continue
+                last_state[key] = data["negated"]
+                fact_id = hashlib.sha256(repr((chapter_number, key, len(facts))).encode()).hexdigest()[:24]
+                facts.append(NarrativeFact(fact_id=fact_id, chapter=chapter_number, **data))
+            if chapter_source(self.project_dir, chapter_number)[1] != source:
+                raise ValueError("Chapter changed during extraction.")
+            updated = graph.model_copy(deep=True)
+            updated.facts = sorted([f for f in graph.facts if f.chapter != chapter_number] + facts,
+                                   key=lambda f: f.chapter)
+            updated.chapter_sources[chapter_number] = source
+            updated.extraction_failures.pop(chapter_number, None)
+            updated.last_chapter_processed = max(updated.chapter_sources, default=0)
+            updated.save(self._graph_path)
+        except Exception as exc:
+            # Keep the previous facts and source fingerprints; record that this
+            # attempt failed, so old facts cannot pass a current verification.
+            graph.extraction_failures[chapter_number] = type(exc).__name__
             try:
-                parsed = json.loads(raw)
-            except Exception:
-                self.logger.error(
-                    "Could not parse fact extraction response for chapter %d.", chapter_number
-                )
-                return []
-
-        if not isinstance(parsed, list):
-            self.logger.error(
-                "Expected JSON array from fact extraction, got %s.", type(parsed).__name__
-            )
-            return []
-
-        graph = self._load_graph()
-        new_facts: list[NarrativeFact] = []
-
-        for item in parsed:
-            if not isinstance(item, dict):
-                continue
-            try:
-                fact = NarrativeFact(
-                    fact_id=NarrativeFact.make_id(
-                        item.get("entity", ""),
-                        item.get("predicate", ""),
-                        item.get("value", ""),
-                    ),
-                    entity=item.get("entity", ""),
-                    entity_type=item.get("entity_type", "character"),
-                    predicate=item.get("predicate", ""),
-                    value=item.get("value", ""),
-                    chapter=chapter_number,
-                    evidence_quote=item.get("evidence_quote", ""),
-                    negated=bool(item.get("negated", False)),
-                )
-            except Exception:
-                self.logger.exception("Skipping malformed fact item: %s", item)
-                continue
-
-            if self._is_duplicate(graph, fact):
-                continue
-
-            graph.add_fact(fact)
-            new_facts.append(fact)
-
-        graph.last_chapter_processed = max(graph.last_chapter_processed, chapter_number)
-        graph.save(self._graph_path)
-        self.logger.info(
-            "Narrative graph updated: %d new facts from chapter %d.", len(new_facts), chapter_number
-        )
-        return new_facts
+                graph.save(self._graph_path)
+            except OSError:
+                self.logger.exception("Could not record narrative extraction failure.")
+            raise NarrativeExtractionError(f"Chapter {chapter_number} narrative extraction failed: {type(exc).__name__}.") from exc
+        self.logger.info("Narrative graph updated: %d verified facts from chapter %d.", len(facts), chapter_number)
+        return facts

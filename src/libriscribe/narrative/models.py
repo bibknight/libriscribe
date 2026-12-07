@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import hashlib
+import os
+import tempfile
 from pathlib import Path
 
 from pydantic import BaseModel, Field
@@ -27,6 +29,8 @@ class NarrativeGraph(BaseModel):
     project_name: str
     facts: list[NarrativeFact] = Field(default_factory=list)
     last_chapter_processed: int = 0
+    chapter_sources: dict[int, str] = Field(default_factory=dict)
+    extraction_failures: dict[int, str] = Field(default_factory=dict)
 
     def add_fact(self, fact: NarrativeFact) -> None:
         self.facts.append(fact)
@@ -34,19 +38,33 @@ class NarrativeGraph(BaseModel):
     def get_facts_for_entity(self, entity: str) -> list[NarrativeFact]:
         return [f for f in self.facts if f.entity.lower() == entity.lower()]
 
-    def get_active_facts(self) -> list[NarrativeFact]:
-        """Return facts not cancelled by a later negated=True fact for same entity+predicate."""
-        cancelled: set[tuple[str, str]] = set()
-        for fact in reversed(self.facts):
+    def get_active_facts(self, before_chapter: int | None = None) -> list[NarrativeFact]:
+        """Resolve states chronologically; a later positive fact can re-establish a state."""
+        active: dict[tuple[str, str, str, str], NarrativeFact] = {}
+        for fact in sorted(self.facts, key=lambda f: f.chapter):
+            if before_chapter is not None and fact.chapter >= before_chapter:
+                continue
+            key = tuple(v.strip().casefold() for v in
+                        (fact.entity_type, fact.entity, fact.predicate, fact.value))
             if fact.negated:
-                cancelled.add((fact.entity.lower(), fact.predicate.lower()))
-        return [
-            f for f in self.facts
-            if not f.negated and (f.entity.lower(), f.predicate.lower()) not in cancelled
-        ]
+                active.pop(key, None)
+            else:
+                active[key] = fact
+        return list(active.values())
 
     def save(self, path: Path) -> None:
-        path.write_text(self.model_dump_json(indent=4), encoding="utf-8")
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
+                                             delete=False) as stream:
+                temporary = Path(stream.name)
+                stream.write(self.model_dump_json(indent=4))
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, path)
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
 
     @classmethod
     def load(cls, path: Path) -> NarrativeGraph:

@@ -490,8 +490,6 @@ class ProjectManagerAgent:
 
     def _review_written_chapter(self, chapter_number: int):
         self.review_content(chapter_number)  # Review for content issues
-        self.update_narrative_graph(chapter_number)  # Update graph before next chapter
-        self.check_narrative_violations(chapter_number)  # Report invariant violations
 
         if (
             self.project_knowledge_base
@@ -543,6 +541,10 @@ class ProjectManagerAgent:
             # Even for human review, we might want style editing
             if typer.confirm("Do you want AI to refine the writing style?"):
                 self.edit_style(chapter_number)
+
+        # Only publish facts from the final saved version after editing/polishing.
+        self.update_narrative_graph(chapter_number)
+        self.check_narrative_violations(chapter_number)
 
     @_serialized_project_write
     def edit_chapter(self, chapter_number: int, pacing_guidance: str = "", quality_guidance: str = "", output_path: str | None = None) -> None:
@@ -601,17 +603,19 @@ class ProjectManagerAgent:
                 console.print(f"    [dim]Flagged: {axis.flagged_excerpts[0][:80]}...[/dim]")
         console.print(f"\n[yellow]Priority fix:[/yellow] {report.priority_fix}")
 
+    @_serialized_project_write
     def update_narrative_graph(self, chapter_number: int) -> None:
-        """Runs NarrativeGraphBuilder.extract_from_chapter to update the persistent graph."""
+        """Required stage: propagate extraction failures to the review checkpoint."""
         if not self.project_knowledge_base or not self.project_dir or not self.llm_client:
-            return
+            raise RuntimeError("Narrative extraction requires an initialized project and client.")
+        from libriscribe.narrative.graph_builder import NarrativeGraphBuilder
+        builder = NarrativeGraphBuilder(self.llm_client, self.project_dir, self.project_knowledge_base)
         try:
-            from libriscribe.narrative.graph_builder import NarrativeGraphBuilder
-            builder = NarrativeGraphBuilder(self.llm_client, self.project_dir, self.project_knowledge_base)
-            new_facts = builder.extract_from_chapter(chapter_number)
-            self.logger.info("Narrative graph: %d new facts from chapter %d.", len(new_facts), chapter_number)
+            facts = builder.extract_from_chapter(chapter_number)
         except Exception:
-            self.logger.exception("Failed to update narrative graph for chapter %d.", chapter_number)
+            console.print(f"[red]Narrative extraction failed for chapter {chapter_number}; continuity unverified.[/red]")
+            raise
+        self.logger.info("Narrative graph: %d verified facts from chapter %d.", len(facts), chapter_number)
 
     def check_narrative_violations(self, chapter_number: int) -> None:
         """Runs InvariantChecker on all scenes of the chapter and prints violations."""
@@ -636,6 +640,11 @@ class ProjectManagerAgent:
             console.print(f"[yellow]Chapter {chapter_number} not found in knowledge base.[/yellow]")
             return
 
+        from libriscribe.narrative.graph_builder import verified_graph
+        graph, missing = verified_graph(graph, self.project_dir, chapter_number)
+        if missing or not chapter.scenes:
+            console.print(f"[yellow]Continuity unverified for chapter {chapter_number}: missing/stale extraction for {missing} or missing scene plans.[/yellow]")
+            return
         checker = InvariantChecker(graph)
         total_violations = 0
         for scene in chapter.scenes:
@@ -647,7 +656,7 @@ class ProjectManagerAgent:
                 console.print(f"       [dim]Evidence (ch{v.established_chapter}): '{v.evidence_quote}'[/dim]")
 
         if total_violations == 0:
-            console.print(f"[green]No narrative violations found for chapter {chapter_number}.[/green]")
+            console.print(f"[green]No prior-state scene-plan violations detected for chapter {chapter_number}.[/green]")
         else:
             console.print(f"\n[bold]{total_violations} violation(s) found for chapter {chapter_number}.[/bold]")
 

@@ -10,7 +10,7 @@ from rich.console import Console
 
 from libriscribe.agents.agent_base import Agent
 from libriscribe.knowledge_base import Chapter, ProjectKnowledgeBase, Scene
-from libriscribe.narrative.graph_builder import NarrativeGraphBuilder
+from libriscribe.narrative.graph_builder import verified_graph
 from libriscribe.narrative.invariant_checker import InvariantChecker
 from libriscribe.narrative.models import NarrativeFact, NarrativeGraph
 from libriscribe.utils import prompts_context as prompts
@@ -78,6 +78,10 @@ class ChapterWriterAgent(Agent):
 
             # Load narrative graph for InvariantChecker
             narrative_graph = self._load_narrative_graph(project_dir, project_knowledge_base.project_name)
+            if project_dir:
+                narrative_graph, missing = verified_graph(narrative_graph, project_dir, chapter_number - 1)
+                if missing:
+                    self.logger.warning("Prior narrative facts unverified for chapters %s", missing)
             # Seed Ch1 graph with character facts so InvariantChecker has context from the start
             if chapter_number == 1 and not narrative_graph.facts and project_knowledge_base.characters:
                 for char in project_knowledge_base.characters.values():
@@ -128,19 +132,6 @@ class ChapterWriterAgent(Agent):
             save_manuscript(output_path, chapter_content)
 
             console.print(f"[green]Chapter {chapter_number} done ({len(ordered_scenes)} scenes).[/green]")
-
-            # Update narrative graph after chapter is fully written
-            if project_dir and self.llm_client:
-                try:
-                    builder = NarrativeGraphBuilder(self.llm_client, project_dir, project_knowledge_base)
-                    new_facts = builder.extract_from_chapter(chapter_number)
-                    self.logger.info(
-                        "Extracted %d new narrative facts from chapter %d.", len(new_facts), chapter_number
-                    )
-                except Exception:
-                    self.logger.exception(
-                        "Narrative graph update failed for chapter %d; existing graph preserved.", chapter_number
-                    )
 
         except Exception as e:
             self.logger.exception("Error writing chapter %d: %s", chapter_number, e)

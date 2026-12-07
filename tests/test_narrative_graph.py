@@ -52,7 +52,7 @@ class TestNarrativeGraphDeduplication(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             project_dir = Path(tmpdir)
             chapter_path = project_dir / "chapter_1.md"
-            chapter_path.write_text("Elena looked out at the burning tower.", encoding="utf-8")
+            chapter_path.write_text("Elena clutched her arm. Her arm still ached.", encoding="utf-8")
 
             llm_mock = MagicMock()
             raw_facts = json.dumps([
@@ -80,7 +80,7 @@ class TestNarrativeGraphDeduplication(unittest.TestCase):
 
         self.assertEqual(len(new_facts), 1)
 
-    def test_builder_deduplicates_across_chapters(self) -> None:
+    def test_builder_preserves_evidence_across_chapters(self) -> None:
         pkb = ProjectKnowledgeBase(project_name="cross-chapter-dup")
 
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -110,7 +110,8 @@ class TestNarrativeGraphDeduplication(unittest.TestCase):
             builder = NarrativeGraphBuilder(llm_mock, project_dir, pkb)
             new_facts = builder.extract_from_chapter(2)
 
-        self.assertEqual(new_facts, [])
+        self.assertEqual(len(new_facts), 1)
+        self.assertEqual(new_facts[0].chapter, 2)
 
 
 class TestNarrativeGraphNegation(unittest.TestCase):

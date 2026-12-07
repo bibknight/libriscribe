@@ -37,7 +37,7 @@ class InvariantChecker:
     ) -> list[Violation]:
         """Return violations for the scene given current active facts."""
         # Only consider facts established before this chapter
-        active = [f for f in self.graph.get_active_facts() if f.chapter < chapter_number]
+        active = self.graph.get_active_facts(before_chapter=chapter_number)
         known_characters = set(project_knowledge_base.characters.keys())
         violations: list[Violation] = []
 

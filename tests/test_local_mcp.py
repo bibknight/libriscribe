@@ -301,9 +301,14 @@ def test_narrative_check_uses_existing_graph_and_returns_structured_violations(t
         project_name="Novel",
         facts=[NarrativeFact(fact_id="dead1", entity="Mira", entity_type="character", predicate="is_dead", value="dead", chapter=1, evidence_quote="Mira fell.")],
     )
+    from libriscribe.narrative.graph_builder import chapter_source
+    (path / "chapter_1.md").write_text("Mira fell.", encoding="utf-8")
+    (path / "chapter_2.md").write_text("Mira spoke.", encoding="utf-8")
+    graph.chapter_sources = {n: chapter_source(path, n)[1] for n in (1, 2)}
     graph.save(path / "narrative_graph.json")
     service = service_for(tmp_path)
     result = service.check_narrative("Novel", 2)
+    assert result["continuity_status"] == "checked"
     assert result["count"] == 1
     assert result["violations"][0]["evidence"] == "Mira fell."
     (path / "narrative_graph.json").unlink()

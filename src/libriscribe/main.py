@@ -1623,8 +1623,12 @@ def narrative_rebuild(
         chapter_path = project_manager.project_dir / f"chapter_{i}.md"
         if chapter_path.exists():
             console.print(f"  Processing chapter {i}...")
-            project_manager.update_narrative_graph(i)
-    console.print("[green]Narrative graph rebuild complete.[/green]")
+            try:
+                project_manager.update_narrative_graph(i)
+            except Exception as exc:
+                console.print(f"[red]Narrative rebuild stopped at chapter {i}: {type(exc).__name__}.[/red]")
+                raise typer.Exit(code=1) from None
+    console.print("[green]Narrative graph rebuild complete for existing chapters.[/green]")
 
 
 @narrative_app.command("check")
@@ -1642,8 +1646,11 @@ def narrative_check(
         tag = "[red]HARD[/red]" if violation["severity"] == "hard" else "[yellow]SOFT[/yellow]"
         console.print(f"  {tag} Scene {violation['scene_number']} — {violation['description']}")
         console.print(f"       [dim]Evidence (ch{violation['established_chapter']}): '{violation['evidence']}'[/dim]")
+    if result["continuity_status"] == "unverified":
+        console.print(f"[yellow]Continuity unverified: {result['unverified_chapters']} (missing/stale extraction or scene plans).[/yellow]")
+        raise typer.Exit(code=1)
     if result["count"] == 0:
-        console.print(f"[green]No narrative violations found for chapter {chapter}.[/green]")
+        console.print(f"[green]No prior-state scene-plan violations detected for chapter {chapter}.[/green]")
     else:
         console.print(f"\n[bold]{result['count']} violation(s) found for chapter {chapter}.[/bold]")
 

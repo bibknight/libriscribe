@@ -538,6 +538,8 @@ class LibriScribeService:
             graph = NarrativeGraph.load(resolved)
         except Exception:
             raise ServiceError("graph_unavailable", "The narrative graph could not be read.") from None
+        from libriscribe.narrative.graph_builder import verified_graph
+        graph, missing = verified_graph(graph, path, number)
         checker = InvariantChecker(graph)
         violations = []
         for scene in chapter.scenes:
@@ -550,7 +552,7 @@ class LibriScribeService:
                     "evidence": violation.evidence_quote,
                     "scene_number": scene.scene_number,
                 })
-        return {"project": project, "chapter_number": number, "violations": violations, "count": len(violations)}
+        return {"project": project, "chapter_number": number, "violations": violations, "count": len(violations), "continuity_status": "unverified" if missing or not chapter.scenes else "checked", "unverified_chapters": missing, "scope": "prior-state scene-plan checks only"}
 
     def _run_write(
         self,
