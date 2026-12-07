@@ -29,6 +29,35 @@ _PROMPT = re.compile(
     r"return the complete rewritten scene|fix only the flagged prose problems|"
     r"do not add new characters, locations, or events)\b", re.IGNORECASE | re.MULTILINE,
 )
+# Standalone meta-language seen in the live Benchmark 02A manuscript. Avoid
+# matching ordinary quoted dialogue or isolated words such as "constraints".
+_REASONING = re.compile(
+    r"^[ \t]*(?:[-*]\s+|\d+[.)]\s+)?(?:\*\*)?(?:"
+    r"the user (?:wants (?:me to (?:write|draft|edit|review)|a (?:scene|chapter))|asked me to (?:write|draft|edit|review))\b|the user wrote\s*:|"
+    r"(?:key|strict) (?:constraints|requirements)\s*[:：]|"
+    r"(?:scene|setting) details\s*[:：]|"
+    r"(?:must|should) begin with (?:the )?title\s*:|"
+    r"(?:opening )?title exactly\s*:|"
+    r"return only (?:complete )?(?:manuscript prose|the revised chapter|the rewritten scene)\b|"
+    r"complete manuscript prose only\b|"
+    r"(?:let me|let's) (?:draft|write|think about the flow)(?: this)?[.!:]\s*$|"
+    r"wait,? (?:there(?:'s| is) a discrepancy in the prompt|the user wrote|the chapter summary says)\b|"
+    r"actually looking carefully\s*:|"
+    r"so i should literally start with\b|"
+    r"character profiles note says\b|"
+    r"then the prose[.!]\s*$"
+    r")", re.I | re.M,
+)
+
+
+def contains_reasoning(text: str) -> bool:
+    """Detect known instruction/reasoning leakage, not ordinary review headings."""
+    return bool(_REASONING.search(text) or re.search(
+        r"^[ \t]*(?:#{1,6}\s*)?(?:here(?:'s| is) (?:a |the )?thinking process|thinking process)\s*:",
+        text, re.I | re.M,
+    ) or re.search(r"(?i)</?(?:think|analysis|reasoning)(?:\s[^<>]*)?>", text))
+
+
 _SCENE = re.compile(r"^\s*(?:#{1,6}\s+)?(?:\*\*)?Scene\s+(\d+)\s*:[^\n]*$", re.I | re.M)
 _HEADING = re.compile(r"^\s*(?:#{1,6}\s+|\*\*)(?:Chapter|Scene)\s+\d+\b.*$", re.I)
 _FENCE = re.compile(r"\A```(?:markdown|md|text)?[ \t]*\n(.*?)\n```[ \t]*\Z", re.S | re.I)
@@ -52,7 +81,7 @@ def validate_manuscript(text: str, *, expected_scenes: list[int] | None = None,
         text = wrapper.group(1).strip()
     if re.search(r"^\s*```", text, re.M):
         raise ManuscriptIntegrityError("unexpected or mixed code fences")
-    if _META.search(text) or _PROMPT.search(text) or re.search(r"(?i)</?(?:think|analysis|reasoning)>", text):
+    if _META.search(text) or _PROMPT.search(text) or contains_reasoning(text):
         raise ManuscriptIntegrityError("prompt or editorial commentary detected")
     if re.search(r"\[Scene\s+\d+\s+content unavailable\]", text, re.I):
         raise ManuscriptIntegrityError("missing scene placeholder")

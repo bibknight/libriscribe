@@ -8,7 +8,7 @@ from libriscribe.utils import prompts_context as prompts
 from libriscribe.utils.file_utils import read_markdown_file
 from libriscribe.knowledge_base import ProjectKnowledgeBase
 from libriscribe.utils.llm_client import LLMClient
-from libriscribe.utils.manuscript_integrity import generate_manuscript, save_manuscript, scene_numbers
+from libriscribe.utils.manuscript_integrity import generate_manuscript, save_manuscript, scene_numbers, validate_manuscript
 from libriscribe.agents.content_reviewer import ContentReviewerAgent
 from libriscribe.utils.prompt_loader import PromptLoader
 # Add this import
@@ -42,6 +42,7 @@ class EditorAgent(Agent):
             chapter_content = read_markdown_file(chapter_path)
             if not chapter_content:
                 raise ValueError(f"Chapter file is empty: {chapter_path}")
+            validate_manuscript(chapter_content)
             chapter_title = self.extract_chapter_title(chapter_content)
 
             # Get the review results first

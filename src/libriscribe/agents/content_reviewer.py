@@ -6,6 +6,7 @@ from libriscribe.agents.agent_base import Agent
 from libriscribe.knowledge_base import ProjectKnowledgeBase
 from libriscribe.utils.llm_client import LLMClient
 from libriscribe.utils.file_utils import read_markdown_file
+from libriscribe.utils.manuscript_integrity import validate_manuscript, contains_reasoning, ManuscriptIntegrityError
 from rich.console import Console
 console = Console()
 logger = logging.getLogger(__name__)
@@ -25,6 +26,7 @@ class ContentReviewerAgent(Agent):
         if not chapter_content:
             print(f"ERROR: Chapter file is empty or not found: {chapter_path}")
             return {}
+        validate_manuscript(chapter_content)
         console.print(f"🔍 [cyan]Reviewing Chapter {chapter_path.split('_')[-1].split('.')[0]}...[/cyan]")
 
         # Use passed PKB; fall back to loading from disk
@@ -67,7 +69,11 @@ class ContentReviewerAgent(Agent):
         """
         try:
             review_results = self.llm_client.generate_content(prompt, max_tokens=4000)
+            if not isinstance(review_results, str) or not review_results.strip() or contains_reasoning(review_results):
+                raise ManuscriptIntegrityError("Invalid or contaminated content review")
             return {"review": review_results}
+        except ManuscriptIntegrityError:
+            raise
         except Exception as e:
             self.logger.exception(f"Error reviewing chapter {chapter_path}: {e}")
             print(f"ERROR: Failed to review chapter {chapter_path}. See log for details.")

@@ -5,7 +5,7 @@ from pathlib import Path
 
 from libriscribe.agents.agent_base import Agent
 from libriscribe.utils.llm_client import LLMClient
-from libriscribe.utils.manuscript_integrity import generate_manuscript, save_manuscript, scene_numbers
+from libriscribe.utils.manuscript_integrity import generate_manuscript, save_manuscript, scene_numbers, validate_manuscript
 from libriscribe.utils.file_utils import read_markdown_file
 from libriscribe.utils.prompts_context import format_style_profile_block
 
@@ -30,6 +30,8 @@ class StyleEditorAgent(Agent):
         chapter_content = read_markdown_file(chapter_path)
         if not chapter_content:
             raise ValueError(f"Chapter file is empty or not found: {chapter_path}")
+
+        validate_manuscript(chapter_content)
 
         tone = getattr(project_knowledge_base, 'tone', 'Informative')
         target_audience = getattr(project_knowledge_base, 'target_audience', 'General')

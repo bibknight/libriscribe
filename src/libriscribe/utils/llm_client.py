@@ -1,5 +1,6 @@
 import json
 import logging
+import re
 from importlib import import_module
 from typing import Dict, Optional
 
@@ -37,6 +38,30 @@ class RecoverableLLMError(Exception):
     def __init__(self, failure_type: str, message: str):
         super().__init__(message)
         self.failure_type = failure_type
+
+
+def _final_text(value) -> str:
+    """Read final text only; never promote reasoning or tool blocks to content.
+
+    Untagged reasoning embedded in a plain string cannot be reliably separated
+    here. Manuscript-specific validation must reject that further downstream.
+    """
+    if isinstance(value, str):
+        text = value.strip()
+    elif isinstance(value, (list, tuple)):
+        parts = []
+        for block in value:
+            kind = block.get("type") if isinstance(block, dict) else getattr(block, "type", None)
+            content = block.get("text") if isinstance(block, dict) else getattr(block, "text", None)
+            if kind in {"text", "output_text"} and isinstance(content, str):
+                parts.append(content)
+        text = "\n".join(parts).strip()
+    else:
+        text = ""
+    # Do not guess where prose begins inside a mixed reasoning payload.
+    if re.search(r"(?i)</?(?:think|analysis|reasoning)(?:\s[^<>]*)?>", text):
+        raise RecoverableLLMError("reasoning_contamination", "Tagged reasoning found in final response content.")
+    return text
 
 
 class LLMClient:
@@ -197,6 +222,7 @@ class LLMClient:
             "provider_server_error",
             "empty_response",
             "invalid_json_after_repair",
+            "reasoning_contamination",
             "provider_not_configured",
         }
 
@@ -345,7 +371,7 @@ class LLMClient:
                 max_tokens=max_tokens,
                 temperature=temperature,
             )
-            content = (response.choices[0].message.content or "").strip()
+            content = _final_text(response.choices[0].message.content)
             self._log_usage(provider, model, prompt, content)
             return content
 
@@ -357,8 +383,7 @@ class LLMClient:
                 temperature=temperature,
                 messages=[{"role": "user", "content": prompt}],
             )
-            block = response.content[0]
-            text_content = (block.text if hasattr(block, "text") else "").strip()  # type: ignore[union-attr]
+            text_content = _final_text(response.content)
             self._log_usage(provider, model, prompt, text_content)
             return text_content
 
@@ -376,7 +401,7 @@ class LLMClient:
                     ),
                 ),
             )
-            text_response = (response.text or "").strip()
+            text_response = _final_text(response.text)
             self._log_usage(provider, model, prompt, text_response)
             return text_response
 
@@ -398,7 +423,7 @@ class LLMClient:
                 timeout=120,
             )
             response.raise_for_status()
-            content = response.json()["choices"][0]["message"]["content"].strip()
+            content = _final_text(response.json()["choices"][0]["message"]["content"])
             self._log_usage(provider, model, prompt, content)
             return content
 
@@ -420,7 +445,7 @@ class LLMClient:
                 timeout=120,
             )
             response.raise_for_status()
-            content = response.json()["choices"][0]["message"]["content"].strip()
+            content = _final_text(response.json()["choices"][0]["message"]["content"])
             self._log_usage(provider, model, prompt, content)
             return content
 
@@ -439,7 +464,7 @@ class LLMClient:
                 accept="application/json",
             )
             response_body = json.loads(response["body"].read())
-            content = response_body["content"][0]["text"].strip()
+            content = _final_text(response_body["content"])
             self._log_usage(provider, model, prompt, content)
             return content
 
@@ -454,7 +479,7 @@ class LLMClient:
                 max_tokens=max_tokens,
                 temperature=temperature,
             )
-            content = (response.choices[0].message.content or "").strip()
+            content = _final_text(response.choices[0].message.content)
             self._log_usage(provider, model, prompt, content)
             return content
 
