@@ -1,6 +1,5 @@
 import json
 import logging
-import re
 from importlib import import_module
 from typing import Dict, Optional
 
@@ -228,6 +227,8 @@ class LLMClient:
     ) -> str:
         self.last_failure_type = None
         prepared_prompt = self._prepare_prompt(prompt, language)
+        if require_valid_json:
+            prepared_prompt += "\n\nReturn valid JSON only, optionally in a JSON code block."
         routes = build_fallback_route_chain(
             primary_provider=self.llm_provider,
             primary_model=self.model or self.default_model,
@@ -338,23 +339,13 @@ class LLMClient:
             openai_module = _require_provider_dependency("openai", "openai")
             assert isinstance(_raw_client, openai_module.OpenAI), f"Expected OpenAI client for {provider}, got {type(_raw_client)}"
             client = _raw_client
-            request_prompt = prompt
-            if provider == "openrouter":
-                request_prompt = (
-                    prompt
-                    + "\n\nPlease format any JSON output in markdown code blocks with ```json```"
-                )
             response = client.chat.completions.create(
                 model=model,
-                messages=[{"role": "user", "content": request_prompt}],
+                messages=[{"role": "user", "content": prompt}],
                 max_tokens=max_tokens,
                 temperature=temperature,
             )
             content = (response.choices[0].message.content or "").strip()
-            if provider == "openrouter" and "```json" not in content and "{" in content:
-                json_match = re.search(r"\{.*\}", content, re.DOTALL)
-                if json_match:
-                    content = f"```json\n{json_match.group()}\n```"
             self._log_usage(provider, model, prompt, content)
             return content
 

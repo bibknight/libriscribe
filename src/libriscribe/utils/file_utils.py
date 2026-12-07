@@ -139,23 +139,15 @@ def get_chapter_files(project_dir: str) -> list[str]:
     return [path for _, path in chapter_files]
 
 
-def extract_json_from_markdown(markdown_text: str) -> Optional[dict[str, Any]]:
-    """Extracts JSON from within Markdown code blocks, handling potential errors."""
-    try:
-        start = markdown_text.find("```json")
-        if start == -1:
-            return None
-
-        start += len("```json")
-        end = markdown_text.find("```", start)
-        if end == -1:
-            return None
-
-        json_str = markdown_text[start:end].strip()
-        return json.loads(json_str)
-
-    except json.JSONDecodeError:
-        return None
-    except Exception:
-        logger.exception("Error extracting JSON from Markdown")
-        return None
+def extract_json_from_markdown(markdown_text: str) -> Optional[Union[dict[str, Any], list[Any]]]:
+    """Parse a complete JSON object or array, raw or in a JSON fence."""
+    candidates = [markdown_text.strip()]
+    candidates.extend(re.findall(r"```json\s*(.*?)```", markdown_text, re.DOTALL | re.IGNORECASE))
+    for candidate in candidates:
+        try:
+            value = json.loads(candidate)
+        except (json.JSONDecodeError, ValueError):
+            continue
+        if isinstance(value, (dict, list)):
+            return value
+    return None
