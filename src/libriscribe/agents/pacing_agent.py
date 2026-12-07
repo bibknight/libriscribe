@@ -1,21 +1,24 @@
 """PacingAgent: cross-chapter arc analysis across 5 pacing axes."""
 from __future__ import annotations
 
-import json
 import logging
 from pathlib import Path
 from typing import Optional
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from libriscribe.agents.agent_base import Agent
 from libriscribe.knowledge_base import ProjectKnowledgeBase
-from libriscribe.utils.file_utils import extract_json_from_markdown, read_markdown_file
+from libriscribe.utils.file_utils import extract_json_from_markdown
 from libriscribe.utils.llm_client import LLMClient
+from libriscribe.utils.assessment import save_assessment, validate_axes
+from libriscribe.narrative.graph_builder import chapter_source
 
 logger = logging.getLogger(__name__)
 
 _PACING_THRESHOLD = 0.70
+PACING_AXES = ("tension_escalation", "act_structure", "chapter_length_consistency",
+               "emotional_beat_variety", "narrative_momentum")
 
 _PACING_PROMPT = """\
 You are an expert developmental editor analysing pacing across a multi-chapter manuscript.
@@ -59,6 +62,8 @@ class PacingReport(BaseModel):
     axes: list[PacingAxis]
     overall_score: float
     priority_fix: str
+    status: str = "succeeded"
+    chapter_sources: dict[int, str] = Field(default_factory=dict)
 
 
 class PacingAgent(Agent):
@@ -78,72 +83,38 @@ class PacingAgent(Agent):
             return None
 
         project_dir = Path(project_knowledge_base.project_dir)
-        chapter_texts = self._load_chapters(project_dir, chapter_numbers)
-        if not chapter_texts:
-            self.logger.warning("No chapter text found for pacing analysis.")
-            return None
-
-        combined = "".join(
-            _CHAPTER_SEPARATOR.format(n=n) + text
-            for n, text in chapter_texts.items()
-        )
-
-        prompt = _PACING_PROMPT.format(
-            title=project_knowledge_base.title,
-            genre=project_knowledge_base.genre,
-            language=project_knowledge_base.language,
-            chapter_texts=combined,
-        )
-
-        try:
-            raw = self.llm_client.generate_content_with_json_repair(prompt, max_tokens=4000)
-        except Exception:
-            self.logger.exception("LLM call failed for pacing analysis.")
-            return None
-
-        parsed = extract_json_from_markdown(raw)
-        if parsed is None:
-            try:
-                parsed = json.loads(raw)
-            except Exception:
-                self.logger.error("Could not parse pacing analysis response.")
-                return None
-
-        if not isinstance(parsed, dict) or "axes" not in parsed:
-            self.logger.error("Unexpected pacing response shape.")
-            return None
-
-        axes: list[PacingAxis] = []
-        for item in parsed.get("axes", []):
-            if not isinstance(item, dict):
-                continue
-            try:
-                axes.append(PacingAxis(
-                    name=str(item.get("name", "")),
-                    score=float(item.get("score", 0.0)),
-                    chapter_assessments=[str(a) for a in item.get("chapter_assessments", [])],
-                    recommendation=str(item.get("recommendation", "")),
-                ))
-            except Exception:
-                self.logger.exception("Skipping malformed pacing axis: %s", item)
-
-        if not axes:
-            self.logger.error("No valid axes parsed for pacing analysis.")
-            return None
-
-        overall = sum(a.score for a in axes) / len(axes)
-        worst = min(axes, key=lambda a: a.score)
-
-        report = PacingReport(
-            chapter_numbers=list(chapter_texts.keys()),
-            axes=axes,
-            overall_score=round(overall, 3),
-            priority_fix=worst.recommendation,
-        )
-
         report_path = project_dir / "pacing_report.json"
-        report_path.write_text(report.model_dump_json(indent=4), encoding="utf-8")
-        self.logger.info("Pacing report saved (overall=%.3f).", overall)
+        sources = {}
+        try:
+            if not chapter_numbers or len(set(chapter_numbers)) != len(chapter_numbers):
+                raise ValueError("Expected distinct chapter numbers")
+            chapters = {}
+            for number in sorted(chapter_numbers):
+                text, sources[number] = chapter_source(project_dir, number)
+                if not text.strip():
+                    raise ValueError(f"Chapter {number} is empty")
+                chapters[number] = text
+            combined = "".join(_CHAPTER_SEPARATOR.format(n=n) + text for n, text in chapters.items())
+            prompt = _PACING_PROMPT.format(title=project_knowledge_base.title,
+                                          genre=project_knowledge_base.genre,
+                                          language=project_knowledge_base.language,
+                                          chapter_texts=combined)
+            raw = self.llm_client.generate_content_with_json_repair(prompt, max_tokens=4000)
+            items = validate_axes(extract_json_from_markdown(raw), PACING_AXES, "chapter_assessments")
+            if any(chapter_source(project_dir, n)[1] != source for n, source in sources.items()):
+                raise ValueError("Chapter changed during pacing assessment")
+            axes = [PacingAxis(**item) for item in items]
+            report = PacingReport(chapter_numbers=list(chapters), axes=axes,
+                                  overall_score=sum(a.score for a in axes) / len(axes),
+                                  priority_fix=min(axes, key=lambda a: a.score).recommendation,
+                                  chapter_sources=sources)
+            data = report.model_dump()
+        except Exception as exc:
+            self.logger.warning("Pacing assessment unverified: %s", exc)
+            report = None
+            data = {"status": "failed", "chapter_numbers": chapter_numbers,
+                    "chapter_sources": sources, "error": str(exc)}
+        save_assessment(report_path, data)
         return report
 
     @staticmethod
@@ -158,18 +129,3 @@ class PacingAgent(Agent):
             for note in axis.chapter_assessments[:2]:
                 lines.append(f"  Context: {note}")
         return "\n".join(lines)
-
-    def _load_chapters(
-        self, project_dir: Path, chapter_numbers: list[int]
-    ) -> dict[int, str]:
-        """Load chapter files, preferring _revised.md over original."""
-        result: dict[int, str] = {}
-        for n in chapter_numbers:
-            revised = project_dir / f"chapter_{n}_revised.md"
-            original = project_dir / f"chapter_{n}.md"
-            path = revised if revised.exists() else original
-            if path.exists():
-                text = read_markdown_file(str(path))
-                if text.strip():
-                    result[n] = text
-        return result

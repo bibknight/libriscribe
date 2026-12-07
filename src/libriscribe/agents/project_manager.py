@@ -43,6 +43,8 @@ from libriscribe.utils.file_utils import (
 )
 from libriscribe.utils.llm_client import LLMClient
 from libriscribe.utils.manuscript_integrity import validate_manuscript
+from libriscribe.utils.assessment import save_assessment
+from libriscribe.narrative.graph_builder import chapter_source
 from libriscribe.utils.model_routing import parse_fallback_chain_string
 from libriscribe.utils.project_status import ProjectWriteBusy, get_stage_status, project_write_lock, update_stage_status
 from libriscribe.workflow_state import inspect_project_progress
@@ -504,13 +506,16 @@ class ProjectManagerAgent:
             pacing_guidance = ""
             if pacing_report is not None:
                 pacing_guidance = PacingAgent.get_editor_guidance(pacing_report)
+            else:
+                console.print("[yellow]Pacing assessment unverified; proceeding without pacing guidance.[/yellow]")
 
             quality_guidance = ""
-            quality_agent = cast(Any, self.agents.get("content_quality"))
+            quality_agent = self._quality_agent()
+            quality_report = None
             if quality_agent is not None and self.project_knowledge_base:
                 quality_report = quality_agent.execute(
                     project_knowledge_base=self.project_knowledge_base,
-                    chapter_number=chapter_number,
+                    chapter_number=chapter_number, original=True,
                 )
                 if quality_report is not None:
                     quality_guidance = (
@@ -526,6 +531,7 @@ class ProjectManagerAgent:
 
             self.edit_chapter(chapter_number, pacing_guidance=pacing_guidance, quality_guidance=quality_guidance)
             self.edit_style(chapter_number)
+            self._verify_final_quality(chapter_number, quality_report)
         elif (
             self.project_knowledge_base
             and self.project_knowledge_base.review_preference == "Human"
@@ -545,6 +551,55 @@ class ProjectManagerAgent:
         # Only publish facts from the final saved version after editing/polishing.
         self.update_narrative_graph(chapter_number)
         self.check_narrative_violations(chapter_number)
+
+    def _quality_agent(self):
+        """Use the configured quality route for both chapter assessments."""
+        agent = self.agents.get("content_quality")
+        if agent is not None and self.llm_client:
+            model = self._get_model_for_agent("content_quality")
+            if model:
+                self.llm_client.set_model(model)
+            self.llm_client.set_fallback_chain(self._get_fallback_chain_for_agent("content_quality"))
+        return cast(Any, agent)
+
+    def _verify_final_quality(self, chapter_number: int, baseline) -> None:
+        """Compare draft and polished revision. Optional assessment failure is explicit.
+
+        Do not discard structurally valid revisions based on missing evidence.
+        A measured regression restores the original as the preferred version,
+        preserving the rejected candidate separately for author inspection.
+        """
+        agent = self._quality_agent()
+        if agent is None or not self.project_knowledge_base or not self.project_dir:
+            console.print("[yellow]Final quality unverified: assessor unavailable.[/yellow]")
+            return
+        candidate = agent.execute(self.project_knowledge_base, chapter_number)
+        if baseline is None or candidate is None:
+            console.print(f"[yellow]Chapter {chapter_number} quality comparison unverified; retaining structurally valid version.[/yellow]")
+            return
+        revised = self.project_dir / f"chapter_{chapter_number}_revised.md"
+        if not revised.exists():
+            return
+        _, original_source = agent._read_source(self.project_dir, chapter_number, True)
+        _, revised_source = chapter_source(self.project_dir, chapter_number)
+        if baseline.source != original_source or candidate.source != revised_source:
+            console.print("[yellow]Quality comparison unverified: manuscript changed.[/yellow]")
+            return
+        if candidate.overall_score >= baseline.overall_score:
+            console.print(f"Chapter {chapter_number} quality comparison: {baseline.overall_score:.3f} -> {candidate.overall_score:.3f}.")
+            return
+        # Preserve the rejected candidate exactly, including its original line endings.
+        # A rename makes the unchanged original the preferred manuscript source.
+        from uuid import uuid4
+        suffix = uuid4().hex
+        rejected = self.project_dir / f"chapter_{chapter_number}_rejected_quality_{suffix}.md"
+        save_assessment(self.project_dir / f"quality_chapter_{chapter_number}_rejected_{suffix}.json",
+                        candidate.model_dump() | {"archived_as": rejected.name})
+        os.replace(revised, rejected)
+        _, source = chapter_source(self.project_dir, chapter_number)
+        final = baseline.model_copy(update={"source": source})
+        save_assessment(self.project_dir / f"quality_chapter_{chapter_number}.json", final.model_dump())
+        console.print(f"[yellow]Chapter {chapter_number} revision scored lower; restored original and archived rejected revision.[/yellow]")
 
     @_serialized_project_write
     def edit_chapter(self, chapter_number: int, pacing_guidance: str = "", quality_guidance: str = "", output_path: str | None = None) -> None:

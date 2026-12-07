@@ -10,7 +10,7 @@ from rich.console import Console
 
 from libriscribe.agents.agent_base import Agent
 from libriscribe.knowledge_base import Chapter, ProjectKnowledgeBase, Scene
-from libriscribe.narrative.graph_builder import verified_graph
+from libriscribe.narrative.graph_builder import verified_graph, chapter_source
 from libriscribe.narrative.invariant_checker import InvariantChecker
 from libriscribe.narrative.models import NarrativeFact, NarrativeGraph
 from libriscribe.utils import prompts_context as prompts
@@ -153,7 +153,11 @@ class ChapterWriterAgent(Agent):
 
         try:
             data = json.loads(prior_quality_path.read_text(encoding="utf-8"))
-            axes = data.get("axes", [])
+            if data.get("status") != "succeeded" or data.get("source") != chapter_source(project_dir, chapter_number - 1)[1]:
+                return ""
+            from libriscribe.agents.content_quality import QUALITY_AXES
+            from libriscribe.utils.assessment import validate_axes
+            axes = validate_axes({"axes": data.get("axes")}, QUALITY_AXES, "flagged_excerpts")
         except Exception:
             self.logger.exception("Could not read prior quality report %s.", prior_quality_path)
             return ""
@@ -317,7 +321,10 @@ class ChapterWriterAgent(Agent):
             self.logger.exception("Quality scoring failed for %s; keeping original.", label)
             return scene_content
 
-        if report is None or report.overall_score >= _QUALITY_REWRITE_THRESHOLD:
+        if report is None:
+            console.print(f"[yellow]Quality unverified for {label}; retaining original scene.[/yellow]")
+            return scene_content
+        if report.overall_score >= _QUALITY_REWRITE_THRESHOLD:
             if report:
                 self.logger.debug(
                     "Scene %s quality OK (%.3f >= %.2f).", label, report.overall_score, _QUALITY_REWRITE_THRESHOLD
@@ -363,7 +370,16 @@ class ChapterWriterAgent(Agent):
             self.logger.warning("Rewrite output too short for %s; keeping original.", label)
             return scene_content
 
-        self.logger.info("Rewrite complete for %s.", label)
+        try:
+            candidate = qa.score_prose(rewritten, scene_label=label)
+        except Exception:
+            self.logger.exception("Rewrite assessment failed for %s; retaining original.", label)
+            candidate = None
+        if candidate is None or candidate.overall_score <= report.overall_score:
+            console.print(f"[yellow]Rewrite not verified as an improvement for {label}; retaining original.[/yellow]")
+            return scene_content
+        self.logger.info("Rewrite accepted for %s (%.3f -> %.3f).", label,
+                         report.overall_score, candidate.overall_score)
         return rewritten
 
     # ------------------------------------------------------------------

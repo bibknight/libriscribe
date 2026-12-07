@@ -1,7 +1,6 @@
 """ContentQualityAgent: measures prose quality across 5 axes for a single chapter."""
 from __future__ import annotations
 
-import json
 import logging
 from pathlib import Path
 from typing import Optional
@@ -10,10 +9,14 @@ from pydantic import BaseModel
 
 from libriscribe.agents.agent_base import Agent
 from libriscribe.knowledge_base import ProjectKnowledgeBase
-from libriscribe.utils.file_utils import extract_json_from_markdown, read_markdown_file
+from libriscribe.utils.file_utils import extract_json_from_markdown
+from libriscribe.utils.assessment import prose_hash, save_assessment, validate_axes
+from libriscribe.narrative.graph_builder import chapter_source
 from libriscribe.utils.llm_client import LLMClient
 
 logger = logging.getLogger(__name__)
+QUALITY_AXES = ("cliche_density", "show_dont_tell_ratio", "dialogue_voice_consistency",
+                "sentence_variety", "scene_function_clarity")
 
 _QUALITY_PROMPT = """\
 You are an expert literary editor. Analyse the chapter prose below across exactly 5 quality axes.
@@ -30,6 +33,7 @@ Axes to evaluate:
 4. sentence_variety - does the chapter vary sentence length and structure? Monotony = sequences of similarly structured sentences. Score 1.0 = high variety.
 5. scene_function_clarity - does each scene clearly advance plot, character, or theme? Score 1.0 = all scenes earn their place.
 
+If dialogue or voice evidence is absent, use 0.5 for dialogue_voice_consistency, an empty excerpt list, and state that evidence is insufficient. Score all five axes.
 Return ONLY a JSON object with a single key "axes" whose value is a list of 5 axis objects in the order above. No other text.
 
 Chapter {chapter_number} prose:
@@ -56,6 +60,9 @@ class QualityReport(BaseModel):
     axes: list[QualityAxis]
     overall_score: float
     priority_fix: str
+    status: str = "succeeded"
+    source: str = ""
+    content_sha256: str = ""
 
 
 class ContentQualityAgent(Agent):
@@ -69,139 +76,70 @@ class ContentQualityAgent(Agent):
         project_knowledge_base: ProjectKnowledgeBase,
         chapter_number: int,
         output_path: Optional[str] = None,
+        *, original: bool = False,
     ) -> Optional[QualityReport]:
-        """Run quality analysis on a chapter. Returns None on failure."""
+        """Score the preferred version, or explicitly score the original draft.
+
+        Failed assessments have a status and no numeric score. The original
+        assessment is separate from the report for the preferred manuscript.
+        """
         if not project_knowledge_base.project_dir:
-            self.logger.error("project_dir not set on knowledge base.")
+            self.logger.error("Quality assessment unverified: project_dir missing.")
             return None
-
-        chapter_path = Path(project_knowledge_base.project_dir) / f"chapter_{chapter_number}.md"
-        prose = read_markdown_file(str(chapter_path))
-        if not prose.strip():
-            self.logger.warning("Chapter %d file empty or missing.", chapter_number)
-            return None
-
-        voice_section = self._build_voice_section(project_knowledge_base, prose)
-        prompt = _QUALITY_PROMPT.format(
-            chapter_number=chapter_number,
-            prose=prose,
-            voice_section=voice_section,
-        )
-
-        try:
-            raw = self.llm_client.generate_content_with_json_repair(prompt, max_tokens=2000)
-        except Exception:
-            self.logger.exception("LLM call failed for chapter %d quality analysis.", chapter_number)
-            return None
-
-        parsed = extract_json_from_markdown(raw)
-        if parsed is None:
-            try:
-                parsed = json.loads(raw)
-            except Exception:
-                self.logger.error("Could not parse quality analysis response for chapter %d.", chapter_number)
-                return None
-
-        if not isinstance(parsed, dict) or "axes" not in parsed:
-            self.logger.error("Unexpected quality analysis response shape for chapter %d.", chapter_number)
-            return None
-
-        axes: list[QualityAxis] = []
-        for item in parsed["axes"]:
-            if not isinstance(item, dict):
-                continue
-            try:
-                axes.append(
-                    QualityAxis(
-                        name=str(item.get("name", "")),
-                        score=float(item.get("score", 0.0)),
-                        flagged_excerpts=[str(e) for e in item.get("flagged_excerpts", [])],
-                        recommendation=str(item.get("recommendation", "")),
-                    )
-                )
-            except Exception:
-                self.logger.exception("Skipping malformed axis item: %s", item)
-
-        if not axes:
-            self.logger.error("No valid axes parsed for chapter %d.", chapter_number)
-            return None
-
-        scoreable = [a for a in axes if a.name != "dialogue_voice_consistency" or a.score > 0]
-        overall = sum(a.score for a in scoreable) / len(scoreable) if scoreable else 0.0
-
-        worst = min(axes, key=lambda a: a.score)
-        priority_fix = worst.recommendation
-
-        report = QualityReport(
-            chapter_number=chapter_number,
-            axes=axes,
-            overall_score=round(overall, 3),
-            priority_fix=priority_fix,
-        )
-
         project_dir = Path(project_knowledge_base.project_dir)
-        default_path = project_dir / f"quality_chapter_{chapter_number}.json"
-        default_path.write_text(report.model_dump_json(indent=4), encoding="utf-8")
-
-        if output_path:
-            Path(output_path).write_text(report.model_dump_json(indent=4), encoding="utf-8")
-
-        self.logger.info(
-            "Quality report saved for chapter %d (overall=%.3f).", chapter_number, overall
-        )
+        default = project_dir / (f"quality_chapter_{chapter_number}_original.json" if original
+                                 else f"quality_chapter_{chapter_number}.json")
+        paths = {default, Path(output_path)} if output_path else {default}
+        source = ""
+        digest = ""
+        try:
+            prose, source = self._read_source(project_dir, chapter_number, original)
+            digest = prose_hash(prose)
+            report = self._assess(prose, chapter_number, self._build_voice_section(project_knowledge_base, prose))
+            if self._read_source(project_dir, chapter_number, original)[1] != source:
+                raise ValueError("Chapter changed during assessment")
+            report.source = source
+            data = report.model_dump()
+        except Exception as exc:
+            self.logger.warning("Quality assessment unverified for chapter %d: %s", chapter_number, exc)
+            report = None
+            data = {"status": "failed", "chapter_number": chapter_number,
+                    "source": source, "content_sha256": digest, "error": str(exc)}
+        for path in paths:
+            save_assessment(path, data)
         return report
 
+    @staticmethod
+    def _read_source(project_dir: Path, number: int, original: bool) -> tuple[str, str]:
+        if not original:
+            return chapter_source(project_dir, number)
+        path = project_dir / f"chapter_{number}.md"
+        prose = path.read_text(encoding="utf-8")
+        return prose, f"{path.name}:{prose_hash(prose)}"
+
     def score_prose(self, prose: str, scene_label: str = "scene") -> Optional[QualityReport]:
-        """Score raw prose text (no file I/O). Used for inline rewrite loop."""
-        prompt = _QUALITY_PROMPT.format(
-            chapter_number=scene_label,
-            prose=prose,
-            voice_section=" No character voice data available; skip this axis if insufficient data.",
-        )
+        """Score raw prose without writing files; None means unverified."""
         try:
-            raw = self.llm_client.generate_content_with_json_repair(prompt, max_tokens=1500)
-        except Exception:
-            self.logger.exception("LLM call failed scoring prose for %s.", scene_label)
+            return self._assess(prose, scene_label, " No character voice data available.")
+        except Exception as exc:
+            self.logger.warning("Quality assessment unverified for %s: %s", scene_label, exc)
             return None
 
-        parsed = extract_json_from_markdown(raw)
-        if parsed is None:
-            try:
-                parsed = json.loads(raw)
-            except Exception:
-                self.logger.error("Could not parse score_prose response for %s.", scene_label)
-                return None
-
-        if not isinstance(parsed, dict) or "axes" not in parsed:
-            return None
-
-        axes: list[QualityAxis] = []
-        for item in parsed.get("axes", []):
-            if not isinstance(item, dict):
-                continue
-            try:
-                axes.append(
-                    QualityAxis(
-                        name=str(item.get("name", "")),
-                        score=float(item.get("score", 0.0)),
-                        flagged_excerpts=[str(e) for e in item.get("flagged_excerpts", [])],
-                        recommendation=str(item.get("recommendation", "")),
-                    )
-                )
-            except Exception:
-                self.logger.exception("Skipping malformed axis: %s", item)
-
-        if not axes:
-            return None
-
-        overall = sum(a.score for a in axes) / len(axes)
-        worst = min(axes, key=lambda a: a.score)
-        return QualityReport(
-            chapter_number=0,
-            axes=axes,
-            overall_score=round(overall, 3),
-            priority_fix=worst.recommendation,
-        )
+    def _assess(self, prose: str, label: int | str, voice_section: str) -> QualityReport:
+        if not prose.strip():
+            raise ValueError("No prose to assess")
+        prompt = _QUALITY_PROMPT.format(chapter_number=label, prose=prose, voice_section=voice_section)
+        raw = self.llm_client.generate_content_with_json_repair(prompt, max_tokens=2000)
+        items = validate_axes(extract_json_from_markdown(raw), QUALITY_AXES, "flagged_excerpts")
+        for item in items:
+            for excerpt in item["flagged_excerpts"]:
+                if len(excerpt.split()) > 40 or excerpt not in prose:
+                    raise ValueError("Quality excerpt is not an exact short quotation from the prose")
+        axes = [QualityAxis(**item) for item in items]
+        return QualityReport(chapter_number=label if isinstance(label, int) else 0,
+                             axes=axes, overall_score=sum(a.score for a in axes) / len(axes),
+                             priority_fix=min(axes, key=lambda a: a.score).recommendation,
+                             content_sha256=prose_hash(prose))
 
     def _build_voice_section(
         self, project_knowledge_base: ProjectKnowledgeBase, prose: str
@@ -218,5 +156,5 @@ class ContentQualityAgent(Agent):
             profiles.append("\n".join(parts))
 
         if not profiles:
-            return " No character voice data available; skip this axis if insufficient data."
+            return " No character voice data available."
         return _VOICE_BLOCK.format(profiles="\n".join(profiles))
