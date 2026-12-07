@@ -1,6 +1,9 @@
 # src/libriscribe/agents/project_manager.py
 
 import logging
+import os
+import re
+import tempfile
 from functools import wraps
 from pathlib import Path
 from typing import Any, cast
@@ -39,8 +42,9 @@ from libriscribe.utils.file_utils import (
     write_markdown_file,
 )
 from libriscribe.utils.llm_client import LLMClient
+from libriscribe.utils.manuscript_integrity import validate_manuscript
 from libriscribe.utils.model_routing import parse_fallback_chain_string
-from libriscribe.utils.project_status import ProjectWriteBusy, project_write_lock, update_stage_status
+from libriscribe.utils.project_status import ProjectWriteBusy, get_stage_status, project_write_lock, update_stage_status
 from libriscribe.workflow_state import inspect_project_progress
 
 console = Console()
@@ -125,49 +129,27 @@ class ProjectManagerAgent:
         progress = inspect_project_progress(
             self.project_dir, self.project_knowledge_base
         )
-        _ = update_stage_status(
-            self.project_dir,
-            "concept",
-            "complete" if progress.concept_complete else "pending",
-        )
-        _ = update_stage_status(
-            self.project_dir,
-            "outline",
-            "complete" if progress.outline_complete else "pending",
-        )
-        _ = update_stage_status(
-            self.project_dir,
-            "characters",
-            "complete"
-            if progress.characters_complete
-            else ("pending" if progress.characters_required else "skipped"),
-        )
-        _ = update_stage_status(
-            self.project_dir,
-            "worldbuilding",
-            "complete"
-            if progress.worldbuilding_complete
-            else ("pending" if progress.worldbuilding_required else "skipped"),
-        )
-        chapter_status = (
-            "complete"
-            if not progress.missing_chapters and progress.chapter_numbers_complete
-            else ("in_progress" if progress.chapter_numbers_complete else "pending")
-        )
-        _ = update_stage_status(
-            self.project_dir,
-            "chapters",
-            chapter_status,
-            completed_chapters=progress.chapter_numbers_complete,
-            missing_chapters=progress.missing_chapters,
-            total_expected=len(progress.chapter_numbers_complete)
-            + len(progress.missing_chapters),
-        )
-        _ = update_stage_status(
-            self.project_dir,
-            "formatting",
-            "complete" if progress.manuscript_exists else "pending",
-        )
+        states = {
+            "concept": "complete" if progress.concept_complete else "pending",
+            "outline": "complete" if progress.outline_complete else "pending",
+            "characters": "complete" if progress.characters_complete else (
+                "pending" if progress.characters_required else "skipped"),
+            "worldbuilding": "complete" if progress.worldbuilding_complete else (
+                "pending" if progress.worldbuilding_required else "skipped"),
+            "chapters": "complete" if not progress.missing_chapters and progress.chapter_numbers_complete
+                else ("in_progress" if progress.chapter_numbers_complete else "pending"),
+            "formatting": "complete" if progress.manuscript_exists else "pending",
+        }
+        for stage, status in states.items():
+            previous = get_stage_status(self.project_dir, stage)
+            if previous.get("status") in {"failed", "in_progress"}:
+                status = previous["status"]
+            extra = {}
+            if stage == "chapters":
+                extra = dict(completed_chapters=progress.chapter_numbers_complete,
+                             missing_chapters=progress.missing_chapters,
+                             total_expected=len(progress.chapter_numbers_complete) + len(progress.missing_chapters))
+            update_stage_status(self.project_dir, stage, status, **extra)
 
     def _mark_stage_started(self, stage_name: str, **extra: object) -> None:
         if self.project_dir:
@@ -185,24 +167,26 @@ class ProjectManagerAgent:
             )
 
     def _mark_stage_finished(self, stage_name: str) -> None:
-        self._sync_project_status()
         if not self.project_dir or not self.project_knowledge_base:
+            raise RuntimeError("Project not initialized.")
+        # Inspect artifacts without letting a previous failure mask this successful attempt.
+        progress = inspect_project_progress(self.project_dir, self.project_knowledge_base)
+        if stage_name == "chapters":
+            update_stage_status(self.project_dir, stage_name,
+                "in_progress" if progress.missing_chapters else "complete",
+                completed_chapters=progress.chapter_numbers_complete,
+                missing_chapters=progress.missing_chapters)
             return
-
-        progress = inspect_project_progress(
-            self.project_dir, self.project_knowledge_base
-        )
         stage_complete_map = {
             "concept": progress.concept_complete,
             "outline": progress.outline_complete,
             "characters": progress.characters_complete,
             "worldbuilding": progress.worldbuilding_complete,
-            "chapters": not progress.missing_chapters
-            and bool(progress.chapter_numbers_complete),
-            "formatting": progress.manuscript_exists,
         }
         if not stage_complete_map.get(stage_name, False):
             self._mark_stage_failed(stage_name, "Stage did not complete successfully.")
+            raise RuntimeError(f"{stage_name} did not produce required project data.")
+        update_stage_status(self.project_dir, stage_name, "complete", message="")
 
     def save_project_data(self):
         """Saves project data using the ProjectKnowledgeBase object."""
@@ -290,13 +274,14 @@ class ProjectManagerAgent:
                     self._sync_project_status()
                     self.refresh_retrieval_index()
                 else:
-                    logger.error(f"File not created: {file_path}")
+                    raise RuntimeError(f"Project data was not saved: {file_path}")
 
             except Exception as e:
                 logger.exception(f"Error saving project data: {e}")
                 print("ERROR: Failed to save project data. See log.")
+                raise
         else:
-            logger.warning("Attempted to save project data before initialization.")
+            raise RuntimeError("Attempted to save project data before initialization.")
 
     def load_project_data(self, project_name: str):
         """Loads project data."""
@@ -356,8 +341,7 @@ class ProjectManagerAgent:
     def run_agent(self, agent_name: str, *args: object, **kwargs: object) -> None:
         """Runs a specific agent, passing project_data."""
         if agent_name not in self.agents:
-            print(f"ERROR: Agent '{agent_name}' not found.")
-            return
+            raise RuntimeError(f"Agent '{agent_name}' not found.")
 
         agent = self.agents[agent_name]
         agent_executor = cast(Any, agent)
@@ -380,21 +364,25 @@ class ProjectManagerAgent:
         ]:
             if self.project_knowledge_base:
                 try:
-                    agent_executor.execute(
+                    result = agent_executor.execute(
                         project_knowledge_base=self.project_knowledge_base,
                         *args,
                         **kwargs,
                     )  # Pass project_knowledge_base
+                    if agent_name == "concept_generator" and not result:
+                        raise RuntimeError("Concept generator returned no concept.")
                 except Exception as e:
                     logger.exception(f"Error running agent {agent_name}: {e}")
                     print(f"ERROR: Agent {agent_name} failed. See log for details.")
-                    if agent_name in {"chapter_writer", "editor", "style_editor"}:
-                        self._mark_stage_failed("chapters", str(e))
-                        raise
+                    stage = {
+                        "concept_generator": "concept", "outliner": "outline",
+                        "character_generator": "characters", "worldbuilding": "worldbuilding",
+                        "chapter_writer": "chapters", "editor": "chapters", "style_editor": "chapters",
+                    }[agent_name]
+                    self._mark_stage_failed(stage, str(e))
+                    raise
             else:
-                print(
-                    f"ERROR: Project data not initialized before running {agent_name}."
-                )
+                raise RuntimeError(f"Project data not initialized before running {agent_name}.")
         else:  # Other agents
             try:
                 agent_executor.execute(*args, **kwargs)
@@ -459,17 +447,48 @@ class ProjectManagerAgent:
             raise ValueError("Project directory is not initialized.")
 
         self._mark_stage_started("chapters", current_chapter=chapter_number)
-        self.run_agent(
-            "chapter_writer",
-            chapter_number=chapter_number,
-            output_path=output_path or str(self.project_dir / f"chapter_{chapter_number}.md"),
-        )
-        self.save_project_data()
-        self._mark_stage_finished("chapters")
+        target = Path(output_path or self.project_dir / f"chapter_{chapter_number}.md")
+        try:
+            self.run_agent("chapter_writer", chapter_number=chapter_number, output_path=str(target))
+            if not is_nonempty_file(target):
+                raise RuntimeError(f"Chapter {chapter_number} was not saved.")
+            self.save_project_data()
+            self._mark_stage_finished("chapters")
+        except Exception as exc:
+            self._mark_stage_failed("chapters", str(exc))
+            raise
 
     def write_and_review_chapter(self, chapter_number: int):
-        """Writes, reviews, and potentially edits a chapter (centralized review logic)."""
-        self.write_chapter(chapter_number)  # Write the chapter
+        """Keep a draft's review checkpoint until the required pipeline succeeds."""
+        if not self.project_dir or not self.project_knowledge_base:
+            raise RuntimeError("Project not initialized.")
+        pending = set(get_stage_status(self.project_dir, "chapters").get("review_pending", []))
+        retry_review = chapter_number in pending and self.does_chapter_exist(chapter_number)
+        pending.add(chapter_number)
+        self._mark_stage_started("chapters", current_chapter=chapter_number,
+                                 review_pending=sorted(pending))
+        try:
+            if retry_review:
+                draft = self.project_dir / f"chapter_{chapter_number}.md"
+                validate_manuscript(draft.read_text(encoding="utf-8"))
+                console.print(f"[cyan]Resuming review of saved Chapter {chapter_number}; draft preserved.[/cyan]")
+            else:
+                self.write_chapter(chapter_number)
+            self._review_written_chapter(chapter_number)
+            self.checkpoint()
+            progress = inspect_project_progress(self.project_dir, self.project_knowledge_base)
+            pending.remove(chapter_number)
+            remaining = [n for n in progress.missing_chapters if n != chapter_number]
+            complete = sorted(set(progress.chapter_numbers_complete) | {chapter_number})
+            update_stage_status(self.project_dir, "chapters",
+                "failed" if pending else ("in_progress" if remaining else "complete"),
+                review_pending=sorted(pending), completed_chapters=complete,
+                missing_chapters=remaining, message="")
+        except Exception as exc:
+            self._mark_stage_failed("chapters", str(exc))
+            raise
+
+    def _review_written_chapter(self, chapter_number: int):
         self.review_content(chapter_number)  # Review for content issues
         self.update_narrative_graph(chapter_number)  # Update graph before next chapter
         self.check_narrative_violations(chapter_number)  # Report invariant violations
@@ -633,195 +652,109 @@ class ProjectManagerAgent:
             console.print(f"\n[bold]{total_violations} violation(s) found for chapter {chapter_number}.[/bold]")
 
     @_serialized_project_write
-    def format_book(self, output_path: str):
-        """Formats the entire book into a single Markdown or PDF file.
-        Robustly handles both original and revised chapters based on the project outline.
-        """
+    def format_book(self, output_path: str) -> list[Path]:
+        """Export complete chapters; return only artifacts actually written in this run."""
         if not self.project_dir:
-            print("ERROR: Project directory not initialized.")
-            return
-
-        self._mark_stage_started("formatting", artifact=Path(output_path).name)
-
-        if not self.project_knowledge_base:
-            self._mark_stage_failed("formatting", "Project knowledge base not loaded.")
-            print("ERROR: Project knowledge base not loaded.")
-            return
-
+            raise RuntimeError("Project directory not initialized.")
+        target = Path(output_path)
+        self._mark_stage_started("formatting", artifact=target.name, artifacts=[])
         try:
-            if not self.llm_client:
-                self._mark_stage_failed("formatting", "LLM client is not initialized.")
-                print("ERROR: LLM client is not initialized.")
-                return
-
-            # Get total expected chapters from knowledge base
-            total_chapters = self.project_knowledge_base.num_chapters
-            if isinstance(total_chapters, tuple):
-                total_chapters = total_chapters[1]  # Get max if it's a range
-
-            console.print(
-                f"[bold]Formatting book with {total_chapters} chapters...[/bold]"
-            )
-
-            # --- Original Version ---
-            original_content = ""
-            missing_chapters = []
-
-            # Iterate through expected chapters
-            for chapter_num in range(1, total_chapters + 1):
-                chapter_path = self.project_dir / f"chapter_{chapter_num}.md"
-                if chapter_path.exists():
-                    chapter_content = read_markdown_file(str(chapter_path))
-                    original_content += chapter_content + "\n\n"
-                    console.print(
-                        f"[green]✓ Added original Chapter {chapter_num}[/green]"
-                    )
-                else:
-                    missing_chapters.append(chapter_num)
-                    console.print(
-                        f"[yellow]! Original Chapter {chapter_num} not found[/yellow]"
-                    )
-
-            if missing_chapters:
-                console.print(
-                    f"[yellow]Warning: Missing original chapters: {missing_chapters}[/yellow]"
-                )
-                if not original_content:
-                    self._mark_stage_failed(
-                        "formatting", "No original chapters found to format."
-                    )
-                    console.print(
-                        "[red]ERROR: No original chapters found to format.[/red]"
-                    )
-                    return
-
-            # Determine output path for original version
-            original_output_path = output_path.replace(".md", "_original.md").replace(
-                ".pdf", "_original.pdf"
-            )
-
+            if not self.project_knowledge_base:
+                raise RuntimeError("Project knowledge base not loaded.")
+            if target.suffix not in {".md", ".pdf"}:
+                raise ValueError("Output format must be .md or .pdf.")
+            if target.suffix == ".pdf" and not self.llm_client:
+                raise RuntimeError("LLM client not initialized.")
+            chapter_status = get_stage_status(self.project_dir, "chapters")
+            if chapter_status.get("review_pending") or chapter_status.get("status") == "failed":
+                raise RuntimeError("Chapter generation or review is incomplete; export blocked.")
+            total = self.project_knowledge_base.num_chapters
+            if isinstance(total, tuple):
+                total = total[1]
+            if total < 1:
+                raise RuntimeError("No chapters expected.")
+            original, revised = [], []
+            has_revised = False
+            for number in range(1, total + 1):
+                source = self.project_dir / f"chapter_{number}.md"
+                text = source.read_text(encoding="utf-8")
+                if not text.strip():
+                    raise RuntimeError(f"Chapter {number} is empty.")
+                validate_manuscript(text)
+                original.append(text)
+                revision = self.project_dir / f"chapter_{number}_revised.md"
+                if revision.exists():
+                    text = revision.read_text(encoding="utf-8")
+                    if not text.strip():
+                        raise RuntimeError(f"Revised chapter {number} is empty.")
+                    validate_manuscript(text)
+                    has_revised = True
+                revised.append(text)
+            original_target = target.with_name(f"{target.stem}_original{target.suffix}")
+            outputs = [(original_target, original)]
+            if has_revised:
+                outputs.append((target, revised))
             title_page = self.create_title_page(self.project_knowledge_base)
-
-            console.print(
-                f"{self.agents['formatting'].name} is: Formatting Original Chapters..."
-            )
-
-            # Save as Markdown or PDF (original version)
-            if original_output_path.endswith(".md"):
-                # Use OptimizedFormattingAgent — no LLM, no token cap
-                formatting_agent = cast(Any, self.agents["formatting"])
-                formatting_agent.execute(str(self.project_dir), original_output_path)
-                console.print("[green]📚 Original version formatted and saved![/green]")
-            elif original_output_path.endswith(".pdf"):
-                prompt = prompts.FORMATTING_PROMPT.format(
-                    chapters=original_content,
-                    language=self.project_knowledge_base.language,
-                )
-                formatted_original = self.llm_client.generate_content(
-                    prompt, max_tokens=32000
-                )
-                formatted_original = title_page + formatted_original
-                self.markdown_to_pdf(formatted_original, original_output_path)
-                console.print("[green]📚 Original version formatted and saved![/green]")
-            else:
-                self._mark_stage_failed(
-                    "formatting",
-                    f"Unsupported output format for original output: {original_output_path}",
-                )
-                console.print(
-                    f"[red]ERROR: Unsupported output format: {original_output_path}. Must be .md or .pdf[/red]"
-                )
-                return
-
-            # --- Revised Version ---
-            revised_content = ""
-            missing_revised_chapters = []
-            has_revised_chapters = False
-
-            # Check if we have any revised chapters
-            for chapter_num in range(1, total_chapters + 1):
-                if (self.project_dir / f"chapter_{chapter_num}_revised.md").exists():
-                    has_revised_chapters = True
-                    break
-
-            if not has_revised_chapters:
-                console.print(
-                    "[yellow]No revised chapters found. Skipping revised version formatting.[/yellow]"
-                )
-                self._mark_stage_finished("formatting")
-                return
-
-            # Process revised chapters
-            for chapter_num in range(1, total_chapters + 1):
-                revised_path = self.project_dir / f"chapter_{chapter_num}_revised.md"
-                original_path = self.project_dir / f"chapter_{chapter_num}.md"
-
-                if revised_path.exists():
-                    chapter_content = read_markdown_file(str(revised_path))
-                    revised_content += chapter_content + "\n\n"
-                    console.print(
-                        f"[green]✓ Added revised Chapter {chapter_num}[/green]"
-                    )
-                elif original_path.exists():
-                    # Fall back to original if revised doesn't exist
-                    chapter_content = read_markdown_file(str(original_path))
-                    revised_content += chapter_content + "\n\n"
-                    console.print(
-                        f"[blue]→ Using original content for Chapter {chapter_num} (no revision found)[/blue]"
-                    )
-                    missing_revised_chapters.append(chapter_num)
-                else:
-                    missing_revised_chapters.append(chapter_num)
-                    console.print(
-                        f"[yellow]! Chapter {chapter_num} not found (neither original nor revised)[/yellow]"
-                    )
-
-            if missing_revised_chapters:
-                console.print(
-                    f"[yellow]Info: {len(missing_revised_chapters)} chapters don't have revised versions[/yellow]"
-                )
-
-            console.print(
-                f"{self.agents['formatting'].name} is: Formatting Revised Chapters..."
-            )
-
-            # Save as Markdown or PDF (revised)
-            if output_path.endswith(".md"):
-                # Use OptimizedFormattingAgent — assembles revised chapters without LLM
-                formatting_agent = cast(Any, self.agents["formatting"])
-                formatting_agent.execute(str(self.project_dir), output_path)
-                console.print(
-                    f"[green]Revised version formatted and saved to: {output_path}[/green]"
-                )
-            elif output_path.endswith(".pdf"):
-                prompt_revised = prompts.FORMATTING_PROMPT.format(
-                    chapters=revised_content,
-                    language=self.project_knowledge_base.language,
-                )
-                formatted_revised = self.llm_client.generate_content(
-                    prompt_revised, max_tokens=32000
-                )
-                title_page = self.create_title_page(self.project_knowledge_base)
-                formatted_revised = title_page + formatted_revised
-                self.markdown_to_pdf(formatted_revised, output_path)
-                console.print(
-                    f"[green]Revised version formatted and saved to: {output_path}[/green]"
-                )
-            else:
-                self._mark_stage_failed(
-                    "formatting", f"Unsupported output format: {output_path}"
-                )
-                console.print(
-                    f"[red]ERROR: Unsupported output format: {output_path}. Must be .md or .pdf[/red]"
-                )
-                return
-
-            self._mark_stage_finished("formatting")
-
-        except Exception as e:
-            self._mark_stage_failed("formatting", str(e))
-            self.logger.exception(f"Error formatting book: {e}")
-            console.print(f"[red]ERROR: Failed to format the book: {str(e)}[/red]")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            # Do not publish any candidate until every requested candidate is verified.
+            with tempfile.TemporaryDirectory(prefix=".libriscribe-export-", dir=target.parent) as directory:
+                staged = []
+                for destination, chapters in outputs:
+                    candidate = Path(directory) / destination.name
+                    content = "\n\n".join(chapters)
+                    if target.suffix == ".md":
+                        headings = []
+                        for number, chapter in enumerate(chapters, 1):
+                            match = re.search(r"^#{1,6}\s+(.+)$", chapter, re.MULTILINE)
+                            heading = match.group(1) if match else f"Chapter {number}"
+                            headings.append(f"{number}. {heading}")
+                        toc = "# Table of Contents\n\n" + "\n".join(headings) + "\n\n---\n\n"
+                        candidate.write_text(title_page + toc + content, encoding="utf-8")
+                    else:
+                        prompt = prompts.FORMATTING_PROMPT.format(
+                            chapters=content, language=self.project_knowledge_base.language)
+                        formatted = self.llm_client.generate_content(prompt, max_tokens=32000)
+                        if not isinstance(formatted, str) or not formatted.strip():
+                            raise RuntimeError("Formatter returned empty content.")
+                        validate_manuscript(formatted)
+                        self.markdown_to_pdf(title_page + formatted, str(candidate))
+                        with candidate.open("rb") as stream:
+                            if stream.read(5) != b"%PDF-":
+                                raise RuntimeError("Invalid PDF header.")
+                            stream.seek(max(0, candidate.stat().st_size - 1024))
+                            if b"%%EOF" not in stream.read():
+                                raise RuntimeError("Invalid PDF footer.")
+                    if not is_nonempty_file(candidate):
+                        raise RuntimeError(f"Export did not create {destination.name}.")
+                    staged.append((candidate, destination))
+                backups = {}
+                published = []
+                try:
+                    for _, destination in staged:
+                        if destination.is_symlink() or (destination.exists() and not destination.is_file()):
+                            raise OSError(f"Not a regular export file: {destination.name}")
+                    for _, destination in staged:
+                        if destination.exists():
+                            backup = Path(directory) / (destination.name + ".previous")
+                            os.replace(destination, backup)
+                            backups[destination] = backup
+                    for candidate, destination in staged:
+                        os.replace(candidate, destination)
+                        published.append(destination)
+                except OSError:
+                    for destination in published:
+                        destination.unlink(missing_ok=True)
+                    for destination, backup in backups.items():
+                        os.replace(backup, destination)
+                    raise
+            paths = [destination for destination, _ in outputs]
+            update_stage_status(self.project_dir, "formatting", "complete",
+                                artifacts=[path.name for path in paths], message="")
+            return paths
+        except Exception as exc:
+            self._mark_stage_failed("formatting", str(exc))
+            self.logger.exception("Error formatting book")
+            raise
 
     def research(self, query: str):
         """Performs web research."""
@@ -865,6 +798,8 @@ class ProjectManagerAgent:
         chapter_path = str(self.project_dir / f"chapter_{chapter_number}.md")
         reviewer = cast(Any, self.agents["content_reviewer"])
         results = reviewer.execute(chapter_path, self.project_knowledge_base) or {}
+        if not isinstance(results, dict) or not isinstance(results.get("review"), str) or not results["review"].strip():
+            raise RuntimeError(f"Content review failed for chapter {chapter_number}.")
         review_text = (
             results.get("review", "No review available.")
             if isinstance(results, dict)
@@ -885,6 +820,7 @@ class ProjectManagerAgent:
             self.save_project_data()  # This should not output anything to console
         except Exception as e:
             logger.error(f"Checkpoint failed: {e}")
+            raise
 
     def create_title_page(
         self, project_knowledge_base: ProjectKnowledgeBase
@@ -914,21 +850,22 @@ class ProjectManagerAgent:
         """Converts the formatted markdown to PDF"""
         pdf = FPDF()
         pdf.add_page()
-        pdf.set_font("Arial", size=12)
-
-        # Basic Markdown parsing and PDF generation
-        lines = markdown_text.split("\n")
-        for line in lines:
-            if line.startswith("# "):  # Chapter heading
-                pdf.set_font("Arial", "B", 16)  # Bold, larger font
-                pdf.cell(0, 10, line[2:], ln=True)  # Remove '#' and add to PDF
-                pdf.set_font("Arial", size=12)  # Reset font
-            elif line.startswith("## "):  # Subheading
-                pdf.set_font("Arial", "B", 14)
-                pdf.cell(0, 10, line[3:], ln=True)
-                pdf.set_font("Arial", size=12)  # Reset font
-            else:  # Regular text
-                pdf.multi_cell(0, 10, line)
+        # Reset the horizontal cursor before each wrapped line. This works with
+        # both PyFPDF and fpdf2, whose multi_cell cursor defaults differ.
+        for line in markdown_text.split("\n"):
+            pdf.set_x(pdf.l_margin)
+            if not line.strip():
+                pdf.ln(10)
+                continue
+            if line.startswith("# "):
+                pdf.set_font("Helvetica", "B", 16)
+                line = line[2:]
+            elif line.startswith("## "):
+                pdf.set_font("Helvetica", "B", 14)
+                line = line[3:]
+            else:
+                pdf.set_font("Helvetica", size=12)
+            pdf.multi_cell(0, 10, line)
         pdf.output(output_path)
 
     def initialize_retrieval(self) -> None:

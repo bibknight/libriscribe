@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from libriscribe.knowledge_base import ProjectKnowledgeBase
@@ -20,6 +20,7 @@ class ProjectProgress:
     next_step: str
     interrupted_stage: str | None
     stage_statuses: dict[str, str]
+    review_pending: list[int] = field(default_factory=list)
 
 
 def has_concept_data(project_knowledge_base: ProjectKnowledgeBase) -> bool:
@@ -77,6 +78,7 @@ def inspect_project_progress(
     project_dir: Path | None, project_knowledge_base: ProjectKnowledgeBase
 ) -> ProjectProgress:
     interrupted_stage = None
+    review_pending: list[int] = []
     stage_statuses: dict[str, str] = {}
     if project_dir:
         payload = load_project_status(project_dir)
@@ -88,15 +90,18 @@ def inspect_project_progress(
                 if isinstance(stage_payload, dict)
             }
         interrupted_stage = get_interrupted_stage(project_dir)
+        chapter_status = stages.get("chapters", {}) if isinstance(stages, dict) else {}
+        if isinstance(chapter_status, dict):
+            review_pending = [n for n in chapter_status.get("review_pending", []) if isinstance(n, int)]
 
-    outline_complete = has_outline_data(project_dir, project_knowledge_base) or (
+    outline_complete = (has_outline_data(project_dir, project_knowledge_base) or (
         stage_statuses.get("outline") == "complete"
-    )
+    )) and stage_statuses.get("outline") != "failed"
     concept_complete = (
         has_concept_data(project_knowledge_base)
         or outline_complete
         or stage_statuses.get("concept") == "complete"
-    )
+    ) and stage_statuses.get("concept") != "failed"
 
     num_characters = project_knowledge_base.get("num_characters", 0)
     if isinstance(num_characters, tuple):
@@ -106,7 +111,7 @@ def inspect_project_progress(
         (not characters_required)
         or has_character_data(project_dir, project_knowledge_base)
         or stage_statuses.get("characters") in {"complete", "skipped"}
-    )
+    ) and stage_statuses.get("characters") != "failed"
 
     worldbuilding_required = bool(
         project_knowledge_base.get("worldbuilding_needed", False)
@@ -115,14 +120,14 @@ def inspect_project_progress(
         (not worldbuilding_required)
         or has_worldbuilding_data(project_dir, project_knowledge_base)
         or stage_statuses.get("worldbuilding") in {"complete", "skipped"}
-    )
+    ) and stage_statuses.get("worldbuilding") != "failed"
 
     expected_chapters = get_expected_chapter_numbers(project_knowledge_base)
     existing_chapters = get_existing_chapter_numbers(project_dir) if project_dir else []
     missing_chapters = [
         chapter_number
         for chapter_number in expected_chapters
-        if chapter_number not in existing_chapters
+        if chapter_number not in existing_chapters or chapter_number in review_pending
     ]
 
     manuscript_exists = False
@@ -137,8 +142,15 @@ def inspect_project_progress(
                     "manuscript_original.pdf",
                 )
             )
-            or stage_statuses.get("formatting") == "complete"
-        )
+        ) and stage_statuses.get("formatting") not in {"failed", "in_progress"}
+        # When an export set was recorded, every reported artifact must still exist.
+        formatting = stages.get("formatting", {}) if isinstance(stages, dict) else {}
+        names = formatting.get("artifacts") if isinstance(formatting, dict) else None
+        if isinstance(names, list) and names:
+            manuscript_exists = manuscript_exists and all(
+                isinstance(name, str) and Path(name).name == name
+                and is_nonempty_file(project_dir / name) for name in names
+            )
 
     if not concept_complete:
         next_step = "concept"
@@ -162,10 +174,11 @@ def inspect_project_progress(
         characters_complete=characters_complete,
         worldbuilding_required=worldbuilding_required,
         worldbuilding_complete=worldbuilding_complete,
-        chapter_numbers_complete=existing_chapters,
+        chapter_numbers_complete=[n for n in existing_chapters if n not in review_pending],
         missing_chapters=missing_chapters,
         manuscript_exists=manuscript_exists,
         next_step=next_step,
         interrupted_stage=interrupted_stage,
         stage_statuses=stage_statuses,
+        review_pending=review_pending,
     )

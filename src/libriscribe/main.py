@@ -645,6 +645,7 @@ def write_and_review_chapters(
     error_mode: ErrorMode = ErrorMode.STOP,
 ):
     """Write and review chapters with configurable progression and error handling."""
+    progress = inspect_project_progress(project_manager.project_dir, project_knowledge_base)
     num_chapters = project_knowledge_base.num_chapters
     if isinstance(num_chapters, tuple):
         num_chapters = num_chapters[1]
@@ -652,7 +653,7 @@ def write_and_review_chapters(
     existing_chapters = [
         chapter_number
         for chapter_number in range(1, num_chapters + 1)
-        if project_manager.does_chapter_exist(chapter_number)
+        if project_manager.does_chapter_exist(chapter_number) and chapter_number not in progress.review_pending
     ]
     missing_chapters = [
         chapter_number
@@ -671,7 +672,7 @@ def write_and_review_chapters(
         console.print(
             "[green]All chapters already exist. Nothing to resume here.[/green]"
         )
-        return
+        return True
 
     auto_progression = progression_mode == StageMode.AUTO
 
@@ -679,8 +680,9 @@ def write_and_review_chapters(
         if not confirm_full_book_run(
             project_knowledge_base, len(missing_chapters), error_mode
         ):
-            return
+            return False
 
+    failures = []
     for i in range(1, num_chapters + 1):
         chapter = project_knowledge_base.get_chapter(i)
         if chapter is None:
@@ -692,7 +694,7 @@ def write_and_review_chapters(
             )
             project_knowledge_base.add_chapter(chapter)
 
-        if project_manager.does_chapter_exist(i):
+        if i in existing_chapters:
             console.print(
                 f"[blue]Skipping existing Chapter {i}: {chapter.title or f'Chapter {i}'}[/blue]"
             )
@@ -701,16 +703,19 @@ def write_and_review_chapters(
         if not auto_progression and not typer.confirm(
             f"\n📝 Ready to write Chapter {i}: {chapter.title}?"
         ):
-            break
+            console.print("[yellow]Chapter writing paused; book is incomplete.[/yellow]")
+            if failures:
+                raise typer.Exit(code=1)
+            return False
 
         console.print(f"\n[cyan]Writing Chapter {i}: {chapter.title}[/cyan]")
 
         try:
             project_manager.write_and_review_chapter(i)
-            project_manager.checkpoint()
             console.print("")
             console.print(f"[green]✅ Chapter {i} completed successfully[/green]")
         except Exception as e:
+            failures.append(i)
             console.print(f"[red]ERROR writing chapter {i}: {str(e)}[/red]")
             logger.exception(f"Error writing chapter {i}")
             if error_mode == ErrorMode.CONTINUE:
@@ -718,7 +723,11 @@ def write_and_review_chapters(
                 continue
             break
 
+    if failures:
+        console.print(f"[red]Chapter writing incomplete. Failed chapters: {failures}. Export blocked.[/red]")
+        raise typer.Exit(code=1)
     console.print("\n[green]Chapter writing process completed![/green]")
+    return True
 
 
 def format_book(
@@ -728,7 +737,8 @@ def format_book(
 ):
     console.print("")
     if mode == StageMode.SKIP:
-        return
+        console.print("[yellow]Export skipped.[/yellow]")
+        return False
 
     should_format = mode == StageMode.AUTO or typer.confirm(
         "Do you want to format the book now?"
@@ -736,7 +746,7 @@ def format_book(
     if should_format:
         if not project_manager.project_dir:
             console.print("[red]ERROR: Project directory not initialized.[/red]")
-            return
+            raise typer.Exit(code=1)
 
         if mode == StageMode.PROMPT:
             selected_output = select_from_list(
@@ -752,9 +762,17 @@ def format_book(
             output_path = str(project_manager.project_dir / "manuscript.md")
         else:
             output_path = str(project_manager.project_dir / "manuscript.pdf")
-        project_manager.format_book(output_path)
-        console.print("")
-        console.print("\n[green]📘 Book formatted and saved![/green]")
+        try:
+            paths = project_manager.format_book(output_path)
+        except Exception as exc:
+            console.print(f"[red]Export failed: {exc}[/red]")
+            raise typer.Exit(code=1) from exc
+        console.print("[green]Book formatted and saved:[/green]")
+        for path in paths:
+            console.print(str(path))
+        return True
+    console.print("[yellow]Export declined.[/yellow]")
+    return False
 
 
 def get_tone_and_audience(project_knowledge_base: ProjectKnowledgeBase):
@@ -805,17 +823,17 @@ def simple_mode():
 
         project_manager.checkpoint()
 
-        write_and_review_chapters(
+        if not write_and_review_chapters(
             project_knowledge_base,
             progression_mode=StageMode.AUTO
             if project_knowledge_base.chapter_writing_mode == "auto"
             else StageMode.PROMPT,
             error_mode=ErrorMode.STOP,
-        )
+        ):
+            return
 
-        # Only format after chapters are written
-        if typer.confirm("\nDo you want to format the book now?"):
-            format_book(project_knowledge_base)
+        if not format_book(project_knowledge_base):
+            return
     else:
         print("Exiting.")
         return
@@ -1124,7 +1142,7 @@ def advanced_mode():
         generate_and_edit_outline(project_knowledge_base)
         generate_characters_if_needed(project_knowledge_base)
         generate_worldbuilding_if_needed(project_knowledge_base)
-        write_and_review_chapters(
+        if not write_and_review_chapters(
             project_knowledge_base,
             progression_mode=StageMode.AUTO
             if project_knowledge_base.chapter_writing_mode == "auto"
@@ -1132,8 +1150,10 @@ def advanced_mode():
             error_mode=ErrorMode.CONTINUE
             if project_knowledge_base.chapter_error_mode == "continue"
             else ErrorMode.STOP,
-        )
-        format_book(project_knowledge_base)
+        ):
+            return
+        if not format_book(project_knowledge_base):
+            return
     else:
         print("Exiting.")
         return
@@ -1219,22 +1239,26 @@ def expert_mode(config_path: str | None = None) -> None:
             )
 
             if config.workflow.chapter_writing != StageMode.SKIP:
-                write_and_review_chapters(
+                if not write_and_review_chapters(
                     project_knowledge_base,
                     progression_mode=config.workflow.chapter_writing,
                     error_mode=config.workflow.chapter_error_mode,
-                )
+                ):
+                    return
 
-            format_book(
+            if not format_book(
                 project_knowledge_base,
                 mode=config.workflow.formatting,
                 output_format=config.workflow.output_format,
-            )
+            ):
+                return
         else:
             print("Exiting.")
             return
 
         console.print("\n[green]🎉 Book creation process complete![/green]")
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[red]Expert mode failed: {e}[/red]")
         raise typer.Exit(code=1)
@@ -1326,8 +1350,13 @@ def format():
         output_path = str(project_manager.project_dir / "manuscript.md")
     else:
         output_path = str(project_manager.project_dir / "manuscript.pdf")
-    project_manager.format_book(output_path)  # Pass output_path here
-    print(f"\nBook formatted and saved to: {output_path}")
+    try:
+        paths = project_manager.format_book(output_path)
+    except Exception as exc:
+        console.print(f"[red]Export failed: {exc}[/red]")
+        raise typer.Exit(code=1) from exc
+    for path in paths:
+        print(f"Book formatted and saved to: {path}")
 
 
 @app.command()
@@ -1428,7 +1457,7 @@ def resume(project_name: str = typer.Option(..., prompt="Project name to resume"
             console.print(
                 f"[cyan]Writing only missing chapters: {progress.missing_chapters}[/cyan]"
             )
-            write_and_review_chapters(
+            if not write_and_review_chapters(
                 project_knowledge_base,
                 progression_mode=StageMode.AUTO
                 if project_knowledge_base.chapter_writing_mode == "auto"
@@ -1436,7 +1465,8 @@ def resume(project_name: str = typer.Option(..., prompt="Project name to resume"
                 error_mode=ErrorMode.CONTINUE
                 if project_knowledge_base.chapter_error_mode == "continue"
                 else ErrorMode.STOP,
-            )
+            ):
+                return
 
         progress = inspect_project_progress(
             project_manager.project_dir, project_knowledge_base
@@ -1445,9 +1475,14 @@ def resume(project_name: str = typer.Option(..., prompt="Project name to resume"
             console.print(
                 "[cyan]All core content is present. Formatting is the next step.[/cyan]"
             )
-            format_book(project_knowledge_base)
+            if not format_book(project_knowledge_base):
+                return
 
-        console.print("[green]Resume flow complete.[/green]")
+        progress = inspect_project_progress(project_manager.project_dir, project_knowledge_base)
+        if progress.next_step == "complete":
+            console.print("[green]Resume flow complete.[/green]")
+        else:
+            console.print(f"[yellow]Resume incomplete. Next step: {progress.next_step}[/yellow]")
 
     except FileNotFoundError:
         print(f"Project '{project_name}' not found.")
