@@ -5,6 +5,7 @@ import re
 from pathlib import Path
 from typing import Optional
 
+from libriscribe.utils.agent_context import task_prompt
 from libriscribe.utils.llm_client import LLMClient
 from libriscribe.utils import prompts_context as prompts
 from libriscribe.utils.prompts_context import format_style_profile_block
@@ -15,18 +16,6 @@ from rich.console import Console
 
 console = Console()
 
-_ADVANCED_FIELDS: list[tuple[str, str]] = [
-    ("inspired_by", "Inspired by"),
-    ("author_experience", "Author experience"),
-    ("key_takeaways", "Key takeaways"),
-    ("case_studies", "Includes case studies"),
-    ("actionable_advice", "Includes actionable advice"),
-    ("marketing_focus", "Marketing focus"),
-    ("sales_focus", "Sales focus"),
-    ("research_question", "Research question"),
-    ("hypothesis", "Hypothesis"),
-    ("methodology", "Methodology"),
-]
 logger = logging.getLogger(__name__)
 
 
@@ -42,35 +31,17 @@ class OutlinerAgent(Agent):
             # --- Step 1: Determine max chapters based on book length FIRST ---
             max_chapters = self._get_max_chapters(project_knowledge_base)
 
-            # Enhance the prompt with explicit chapter count instruction
-            if project_knowledge_base.book_length == "Short Story":
-                initial_prompt = prompts.OUTLINE_PROMPT.format(**project_knowledge_base.model_dump())
-                initial_prompt += f"\n\nIMPORTANT: This is a SHORT STORY. Generate EXACTLY {max_chapters} chapters. Do not exceed this limit."
-            elif project_knowledge_base.book_length == "Novella":
-                initial_prompt = prompts.OUTLINE_PROMPT.format(**project_knowledge_base.model_dump())
-                initial_prompt += f"\n\nIMPORTANT: This is a NOVELLA. Generate EXACTLY {max_chapters} chapters. Do not exceed this limit."
-            else:
-                initial_prompt = prompts.OUTLINE_PROMPT.format(**project_knowledge_base.model_dump())
-                initial_prompt += f"\n\nIMPORTANT: Generate at most {max_chapters} chapters."
-
-            # Inject style profile block when present
-            style_profile_block = format_style_profile_block(project_knowledge_base.style_profile)
-            if style_profile_block:
-                initial_prompt += f"\n\n{style_profile_block}"
-
-            # Task 10: Append user's chapter count preference to prompt (only when explicitly set)
-            num_ch_str = project_knowledge_base.get("num_chapters_str", "")
-            if num_ch_str and str(num_ch_str) not in ("0", ""):
-                initial_prompt += f"\nAuthor's preferred chapter count: {num_ch_str}."
-
-            # Task 3: Append advanced-mode author notes to prompt
-            notes = []
-            for field, label in _ADVANCED_FIELDS:
-                val = project_knowledge_base.get(field)
-                if val is not None and val is not False and str(val).strip():
-                    notes.append(f"  - {label}: {val}")
-            if notes:
-                initial_prompt += "\n\nAuthor notes (incorporate into structure):\n" + "\n".join(notes)
+            count_rule = (f"Generate EXACTLY {max_chapters} chapters."
+                          if project_knowledge_base.book_length in ("Short Story", "Novella")
+                          else f"Generate at most {max_chapters} chapters.")
+            fields = {key: getattr(project_knowledge_base, key) for key in
+                      ("genre", "title", "category", "language", "tone", "target_audience", "book_length")}
+            initial_prompt = task_prompt(
+                "Generate chapter outline", prompts.OUTLINE_PROMPT + "\n" + count_rule,
+                pkb=project_knowledge_base, fields=fields,
+                generated={"description": project_knowledge_base.description, "logline": project_knowledge_base.logline,
+                           "style_profile": format_style_profile_block(project_knowledge_base.style_profile)},
+            )
 
             console.print("📝 [cyan]Creating chapter outline...[/cyan]")
             initial_outline = self.llm_client.generate_content(initial_prompt, max_tokens=3000, temperature=0.5)
@@ -171,20 +142,15 @@ class OutlinerAgent(Agent):
     def generate_scene_outline(self, project_knowledge_base: ProjectKnowledgeBase, chapter: Chapter) -> bool:
         """Generates the scene outline for a single chapter."""
         try:
-            dq = project_knowledge_base.dynamic_questions
-            dq_note = ""
-            if dq:
-                dq_lines = "\n".join(f"  - {q}: {a}" for q, a in dq.items())
-                dq_note = f"\n\nGenre-specific author details:\n{dq_lines}"
-            scene_prompt = f"""
-            Create a detailed outline for the scenes in Chapter {chapter.chapter_number}: {chapter.title}
-            of a {project_knowledge_base.genre} book titled "{project_knowledge_base.title}"
-            which is categorized as {project_knowledge_base.category}.
-            The book should be written in {project_knowledge_base.language}.
+            template = """
+            Create a detailed outline for the scenes in Chapter {chapter_number}: {chapter_title}
+            of a {genre} book titled "{title}"
+            which is categorized as {category}.
+            The book should be written in {language}.
 
-            Book Description: {project_knowledge_base.description}{dq_note}
+            Book Description: {description}
 
-            Chapter Summary: {chapter.summary}
+            Chapter Summary: {chapter_summary}
 
             The outline should include a breakdown of 3-6 scenes for this chapter, with EACH scene having:
             * Scene Number: (e.g., Scene 1, Scene 2, etc.)
@@ -215,19 +181,15 @@ class OutlinerAgent(Agent):
             Be sure to include all main characters relevant to this chapter and create a natural flow between scenes.
             """
 
-            # Inject style profile block when present
-            scene_style_block = format_style_profile_block(project_knowledge_base.style_profile)
-            if scene_style_block:
-                scene_prompt += f"\n\n{scene_style_block}"
-
-            # Task 3: Append advanced-mode author notes to scene prompt
-            notes = []
-            for field, label in _ADVANCED_FIELDS:
-                val = project_knowledge_base.get(field)
-                if val is not None and val is not False and str(val).strip():
-                    notes.append(f"  - {label}: {val}")
-            if notes:
-                scene_prompt += "\n\nAuthor notes (maintain consistency with these):\n" + "\n".join(notes)
+            scene_prompt = task_prompt(
+                "Generate scene outline", template, pkb=project_knowledge_base,
+                fields={"chapter_number": chapter.chapter_number, "genre": project_knowledge_base.genre,
+                        "title": project_knowledge_base.title, "category": project_knowledge_base.category,
+                        "language": project_knowledge_base.language},
+                generated={"chapter_title": chapter.title, "description": project_knowledge_base.description,
+                           "chapter_summary": chapter.summary,
+                           "style_profile": format_style_profile_block(project_knowledge_base.style_profile)},
+            )
 
             console.print(f"  Generating Scene Outline for Chapter {chapter.chapter_number}...")
             scene_outline_md = self.llm_client.generate_content(scene_prompt, max_tokens=2000, temperature=0.5)

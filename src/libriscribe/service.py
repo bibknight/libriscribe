@@ -193,6 +193,7 @@ class LibriScribeService:
                     project_name=project,
                     title=title.strip(),
                     description=description.strip() or "No description provided.",
+                    author_description=description.strip() or None,
                     category=category.strip(),
                     genre=genre.strip(),
                     language=language.strip(),

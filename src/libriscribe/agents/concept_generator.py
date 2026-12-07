@@ -1,8 +1,8 @@
 # src/libriscribe/agents/concept_generator.py
-import json
 import logging
 from typing import Any, Optional
 
+from libriscribe.utils.agent_context import task_prompt
 from libriscribe.utils.llm_client import LLMClient
 from libriscribe.agents.agent_base import Agent
 from libriscribe.utils.file_utils import (
@@ -36,48 +36,19 @@ class ConceptGeneratorAgent(Agent):
             # --- Step 1: Initial Concept Generation ---
             user_title = project_knowledge_base.title
             has_user_title = bool(user_title and user_title != "Untitled")
-            title_instruction = (
-                f'"title": MUST be exactly "{user_title}". Do not change it.'
-                if has_user_title
-                else '"title": A compelling title.'
+            common = dict(book_title=project_knowledge_base.title, genre=project_knowledge_base.genre,
+                          category=project_knowledge_base.category, language=project_knowledge_base.language,
+                          book_length=project_knowledge_base.book_length)
+            initial_prompt = task_prompt(
+                "Generate book concept",
+                "Generate a {genre} {category} concept in {language} for {book_length}. "
+                "Use the original author premise and answers when present. Develop the premise without replacing "
+                "specified characters, events, moral responsibility or constraints. "
+                "Preserve {book_title} if it is not Untitled. Return a JSON object with title, logline and description "
+                "(100-200 words, appropriate to book length).",
+                pkb=project_knowledge_base, fields=common,
+                generated={"current_description": project_knowledge_base.description},
             )
-
-            if project_knowledge_base.book_length == "Short Story":
-                initial_prompt = f"""Generate a concise book concept for a {project_knowledge_base.genre} {project_knowledge_base.category} short story.
-                    The book should be written in {project_knowledge_base.language}.
-
-                    Initial ideas: {project_knowledge_base.description}.
-
-                    Return a JSON object within a Markdown code block.  Include:
-                    - {title_instruction}
-                    - "logline": A one-sentence summary.
-                    - "description": A short description (around 100-150 words).
-
-                    ```json
-                    {{
-                        "title": "...",
-                        "logline": "...",
-                        "description": "..."
-                    }}
-                    ```"""
-            else:
-                initial_prompt = f"""Generate a book concept for a {project_knowledge_base.genre} {project_knowledge_base.category} ({project_knowledge_base.book_length}).
-                The book should be written in {project_knowledge_base.language}.
-
-                Initial ideas: {project_knowledge_base.description}.
-
-                Return a JSON object within a Markdown code block. Include:
-                - {title_instruction}
-                - "logline": A one-sentence summary.
-                - "description": A description (around 200 words).
-
-                ```json
-                {{
-                    "title": "...",
-                    "logline": "...",
-                    "description": "..."
-                }}
-                ```"""
 
             console.print("🧠 [cyan]Generating initial concept...[/cyan]")
             initial_concept_md = self.llm_client.generate_content_with_json_repair(
@@ -94,19 +65,13 @@ class ConceptGeneratorAgent(Agent):
                 return None
 
             # --- Step 2: Critique the Concept ---
-            initial_concept_str = json.dumps(initial_concept_json, indent=2)
-            critique_prompt = f"""Critique the following book concept:
-
-            ```json
-            {initial_concept_str}
-            ```
-            The book should be written in {project_knowledge_base.language}.
-
-            Evaluate:
-            - **Title:** Is it compelling and relevant?
-            - **Logline:** Is it concise and does it capture the core conflict?
-            - **Description:** Is it well-written, engaging, and does it provide a clear sense of the story?  Are there any obvious weaknesses or areas for improvement? Be specific and constructive.
-            """
+            critique_prompt = task_prompt(
+                "Critique book concept",
+                "Evaluate {initial_concept} for title, logline, clarity, engagement and fidelity to the author requirements. "
+                "Identify contradictions and recommend corrections, not replacement of specified facts.",
+                pkb=project_knowledge_base, fields=common,
+                generated={"initial_concept": initial_concept_json},
+            )
             console.print("🔍 [cyan]Evaluating concept quality...[/cyan]")
             critique = self.llm_client.generate_content(critique_prompt)
             if not critique:
@@ -114,26 +79,13 @@ class ConceptGeneratorAgent(Agent):
                 return None
 
             # --- Step 3: Refine the Concept ---
-            refine_prompt = f"""Refine the book concept based on the critique.  Address the weaknesses and improve the concept.
-            The book should be written in {project_knowledge_base.language}.
-
-            Original Concept:
-            ```json
-            {initial_concept_str}
-            ```
-
-            Critique:
-            {critique}
-
-            Return the REFINED concept as a JSON object within a Markdown code block:
-             ```json
-            {{
-                "title": "...",
-                "logline": "...",
-                "description": "..."
-            }}
-            ```
-            """
+            refine_prompt = task_prompt(
+                "Refine book concept",
+                "Refine {initial_concept} using {critique} only where compatible with the author requirements. "
+                "Preserve {book_title} if it is not Untitled. Return a JSON object with title, logline and description.",
+                pkb=project_knowledge_base, fields=common,
+                generated={"initial_concept": initial_concept_json}, feedback={"critique": critique},
+            )
             console.print("✨ [cyan]Refining concept...[/cyan]")
             refined_concept_md = self.llm_client.generate_content_with_json_repair(
                 refine_prompt

@@ -303,7 +303,7 @@ Chapter {chapter_number}: {chapter_title}
 Reviewer feedback to address:
 {review_feedback}
 
-Fix all reviewer issues plus:
+Address reviewer issues only where compatible with author requirements, plus:
 - Structure, pacing, clarity, plot advancement
 - Plot holes, inconsistencies, transitions, dialogue
 - Style consistency, passive voice, weak verbs, imagery

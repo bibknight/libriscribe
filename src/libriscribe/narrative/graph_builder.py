@@ -8,6 +8,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, StrictBool, StrictStr
 
+from libriscribe.utils.agent_context import task_prompt
 from libriscribe.knowledge_base import ProjectKnowledgeBase
 from libriscribe.narrative.models import NarrativeFact, NarrativeGraph
 from libriscribe.utils.file_utils import extract_json_from_markdown
@@ -121,7 +122,9 @@ class NarrativeGraphBuilder:
             prose, source = chapter_source(self.project_dir, chapter_number)
             validate_manuscript(prose)
             raw = self.llm_client.generate_content_with_json_repair(
-                _EXTRACT_PROMPT.format(chapter_number=chapter_number, prose=prose), max_tokens=8000)
+                task_prompt("Extract established narrative facts only", _EXTRACT_PROMPT,
+                            pkb=self.project_knowledge_base, fields={"chapter_number": chapter_number},
+                            manuscript={"prose": prose}), max_tokens=8000)
             parsed = extract_json_from_markdown(raw) if isinstance(raw, str) else None
             if not isinstance(parsed, list):
                 raise ValueError("Expected a JSON array of narrative facts.")

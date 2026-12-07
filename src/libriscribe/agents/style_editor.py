@@ -3,6 +3,7 @@
 import logging
 from pathlib import Path
 
+from libriscribe.utils.agent_context import task_prompt
 from libriscribe.agents.agent_base import Agent
 from libriscribe.utils.llm_client import LLMClient
 from libriscribe.utils.manuscript_integrity import generate_manuscript, save_manuscript, scene_numbers, validate_manuscript
@@ -39,23 +40,15 @@ class StyleEditorAgent(Agent):
         style_block = format_style_profile_block(project_knowledge_base.style_profile)
 
         console.print(f"🎨 [cyan]Polishing writing style for Chapter {chapter_number}...[/cyan]")
-        prompt = f"""
-        You are a style editor. Refine the writing style of the following chapter excerpt...
-
-        Target Tone: {tone}
-        Target Audience: {target_audience}
-        Language: {project_knowledge_base.language}
-        """
-        if style_block:
-            prompt += f"\n{style_block}\n"
-        prompt += """
-        Return only the complete revised chapter, preserving scene headings.
-
-        Chapter Excerpt:
-        ---
-        """ + chapter_content + """
-        ---
-        """
+        prompt = task_prompt(
+            "Polish chapter style without changing facts or scene structure",
+            "Refine the chapter in {language} for {target_audience}, with tone {tone}. "
+            "Use the style reference only where compatible with author requirements. "
+            "Return only the complete revised chapter, preserving scene headings.",
+            pkb=project_knowledge_base,
+            fields={"language": project_knowledge_base.language, "tone": tone, "target_audience": target_audience},
+            generated={"style_profile": style_block}, manuscript={"chapter_content": chapter_content},
+        )
         try:
             revised_text = generate_manuscript(
                 self.llm_client.generate_content, prompt,

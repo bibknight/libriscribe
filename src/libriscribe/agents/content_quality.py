@@ -7,12 +7,14 @@ from typing import Optional
 
 from pydantic import BaseModel
 
+from libriscribe.utils.agent_context import task_prompt
 from libriscribe.agents.agent_base import Agent
 from libriscribe.knowledge_base import ProjectKnowledgeBase
 from libriscribe.utils.file_utils import extract_json_from_markdown
 from libriscribe.utils.assessment import prose_hash, save_assessment, validate_axes
 from libriscribe.narrative.graph_builder import chapter_source
 from libriscribe.utils.llm_client import LLMClient
+from libriscribe.utils.manuscript_integrity import validate_manuscript
 
 logger = logging.getLogger(__name__)
 QUALITY_AXES = ("cliche_density", "show_dont_tell_ratio", "dialogue_voice_consistency",
@@ -95,7 +97,7 @@ class ContentQualityAgent(Agent):
         try:
             prose, source = self._read_source(project_dir, chapter_number, original)
             digest = prose_hash(prose)
-            report = self._assess(prose, chapter_number, self._build_voice_section(project_knowledge_base, prose))
+            report = self._assess(prose, chapter_number, self._build_voice_section(project_knowledge_base, prose), project_knowledge_base)
             if self._read_source(project_dir, chapter_number, original)[1] != source:
                 raise ValueError("Chapter changed during assessment")
             report.source = source
@@ -117,18 +119,23 @@ class ContentQualityAgent(Agent):
         prose = path.read_text(encoding="utf-8")
         return prose, f"{path.name}:{prose_hash(prose)}"
 
-    def score_prose(self, prose: str, scene_label: str = "scene") -> Optional[QualityReport]:
+    def score_prose(self, prose: str, scene_label: str = "scene", *,
+                    pkb: ProjectKnowledgeBase | None = None) -> Optional[QualityReport]:
         """Score raw prose without writing files; None means unverified."""
         try:
-            return self._assess(prose, scene_label, " No character voice data available.")
+            voice = self._build_voice_section(pkb, prose) if pkb else " No character voice data available."
+            return self._assess(prose, scene_label, voice, pkb)
         except Exception as exc:
             self.logger.warning("Quality assessment unverified for %s: %s", scene_label, exc)
             return None
 
-    def _assess(self, prose: str, label: int | str, voice_section: str) -> QualityReport:
+    def _assess(self, prose: str, label: int | str, voice_section: str, pkb: ProjectKnowledgeBase | None = None) -> QualityReport:
         if not prose.strip():
             raise ValueError("No prose to assess")
-        prompt = _QUALITY_PROMPT.format(chapter_number=label, prose=prose, voice_section=voice_section)
+        validate_manuscript(prose)
+        prompt = task_prompt("Score prose quality only", _QUALITY_PROMPT, pkb=pkb,
+                             fields={"chapter_number": label}, generated={"voice_section": voice_section},
+                             manuscript={"prose": prose})
         raw = self.llm_client.generate_content_with_json_repair(prompt, max_tokens=2000)
         items = validate_axes(extract_json_from_markdown(raw), QUALITY_AXES, "flagged_excerpts")
         for item in items:

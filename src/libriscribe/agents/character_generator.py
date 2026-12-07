@@ -5,6 +5,7 @@ import logging
 from typing import Optional
 from pathlib import Path
 
+from libriscribe.utils.agent_context import task_prompt
 from libriscribe.utils.llm_client import LLMClient
 from libriscribe.utils import prompts_context as prompts
 from libriscribe.utils.prompts_context import format_style_profile_block
@@ -26,25 +27,17 @@ class CharacterGeneratorAgent(Agent):
     def execute(self, project_knowledge_base: ProjectKnowledgeBase, output_path: Optional[str] = None) -> None:
         try:
             console.print("👥 [cyan]Creating character profiles...[/cyan]")
-            prompt = prompts.CHARACTER_PROMPT.format(
-                title=project_knowledge_base.title,
-                genre=project_knowledge_base.genre,
-                category=project_knowledge_base.category,
-                language=project_knowledge_base.language,
-                description=project_knowledge_base.description,
-                num_characters=project_knowledge_base.num_characters
+            fields = dict(title=project_knowledge_base.title, genre=project_knowledge_base.genre,
+                          category=project_knowledge_base.category, language=project_knowledge_base.language)
+            fields["num_characters"] = project_knowledge_base.num_characters
+            prompt = task_prompt(
+                "Generate character profiles", prompts.CHARACTER_PROMPT,
+                pkb=project_knowledge_base, fields=fields,
+                generated={"description": project_knowledge_base.description,
+                           "style_profile": format_style_profile_block(project_knowledge_base.style_profile),
+                           "outline": project_knowledge_base.outline},
             )
 
-            style_block = format_style_profile_block(project_knowledge_base.style_profile)
-            if style_block:
-                prompt += f"\n\n{style_block}"
-
-            dq = project_knowledge_base.dynamic_questions
-            if dq:
-                dq_lines = "\n".join(f"  - {q}: {a}" for q, a in dq.items())
-                prompt += f"\n\nGenre-specific author details:\n{dq_lines}"
-
-            # Lower temperature for more structured output
             character_json_str = self.llm_client.generate_content_with_json_repair(prompt, max_tokens=4000, temperature=0.5)
 
             if not character_json_str:

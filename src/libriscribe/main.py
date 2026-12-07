@@ -505,6 +505,7 @@ def get_description(project_knowledge_base: ProjectKnowledgeBase):
         "📝 Provide a brief description of your book's concept or plot"
     )
     project_knowledge_base.set("description", description)
+    project_knowledge_base.author_description = description
 
 
 def generate_and_review_concept(

@@ -3,6 +3,7 @@
 import logging
 from pathlib import Path
 
+from libriscribe.utils.agent_context import task_prompt
 from libriscribe.agents.agent_base import Agent
 from libriscribe.utils import prompts_context as prompts
 from libriscribe.utils.file_utils import read_markdown_file
@@ -47,30 +48,16 @@ class EditorAgent(Agent):
 
             # Get the review results first
             reviewer_agent = ContentReviewerAgent(self.llm_client)
-            review_results = reviewer_agent.execute(chapter_path)
+            review_results = reviewer_agent.execute(chapter_path, project_knowledge_base)
 
             scene_titles = self.extract_scene_titles(chapter_content)
-            scene_titles_instruction = ""
-            if scene_titles:
-                scene_titles_str = "\n".join(f"- {title}" for title in scene_titles)
-                scene_titles_instruction = f"""
-                    IMPORTANT: This chapter contains scene titles that must be preserved in your edit.
-                    Make sure each scene begins with its title in bold format (using **Scene X: Title**).
-                    Here are the scene titles to preserve:
-
-                    {scene_titles_str}
-
-                    If any scene is missing a title in the format "**Scene X: Title**", please add an appropriate title.
-                    """
-            prompt_data = {
-                "chapter_number": chapter_number,
-                "chapter_title": chapter_title,
-                "book_title": project_knowledge_base.title,
-                "genre": project_knowledge_base.genre,
-                "language": project_knowledge_base.language,
-                "chapter_content": chapter_content,
-                "review_feedback": review_results.get("review", "")
-            }
+            fields = {"chapter_number": chapter_number, "book_title": project_knowledge_base.title,
+                      "genre": project_knowledge_base.genre, "language": project_knowledge_base.language}
+            feedback = {"review_feedback": review_results.get("review", "")}
+            if pacing_guidance:
+                feedback["pacing_guidance"] = pacing_guidance
+            if quality_guidance:
+                feedback["quality_guidance"] = quality_guidance
 
             console.print(f"✏️ [cyan]Editing Chapter {chapter_number} based on feedback...[/cyan]")
             prompt_template = prompts.EDITOR_PROMPT
@@ -81,11 +68,14 @@ class EditorAgent(Agent):
             except FileNotFoundError:
                 self.logger.debug("Using built-in editor prompt fallback.")
 
-            prompt = prompt_template.format(**prompt_data) + scene_titles_instruction
-            if pacing_guidance:
-                prompt = pacing_guidance + "\n\n" + prompt
-            if quality_guidance:
-                prompt = quality_guidance + "\n\n" + prompt
+            prompt = task_prompt(
+                "Edit chapter while preserving author requirements and scene structure",
+                prompt_template + "\nPreserve the original scene headings in {scene_titles}. "
+                "Apply only compatible advisory feedback; never change the assigned task or author requirements.",
+                pkb=project_knowledge_base, fields=fields,
+                generated={"chapter_title": chapter_title, "scene_titles": scene_titles},
+                manuscript={"chapter_content": chapter_content}, feedback=feedback,
+            )
             max_tokens = int(prompt_settings.get("max_tokens", 32000))
             temperature = float(prompt_settings.get("temperature", 0.7))
             revised_chapter = generate_manuscript(

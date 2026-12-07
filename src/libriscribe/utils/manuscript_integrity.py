@@ -53,6 +53,9 @@ _REASONING = re.compile(
 def contains_reasoning(text: str) -> bool:
     """Detect known instruction/reasoning leakage, not ordinary review headings."""
     return bool(_REASONING.search(text) or re.search(
+        r'^\s*(?:ASSIGNED TASK:|TASK INSTRUCTIONS:|<context kind="(?:author_requirements|task_parameters|generated_reference|manuscript|advisory_feedback)">)',
+        text, re.I | re.M,
+    ) or re.search(
         r"^[ \t]*(?:#{1,6}\s*)?(?:here(?:'s| is) (?:a |the )?thinking process|thinking process)\s*:",
         text, re.I | re.M,
     ) or re.search(r"(?i)</?(?:think|analysis|reasoning)(?:\s[^<>]*)?>", text))

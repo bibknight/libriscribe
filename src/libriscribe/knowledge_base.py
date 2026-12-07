@@ -101,6 +101,8 @@ class ProjectKnowledgeBase(BaseModel):
     title: str = "Untitled"
     genre: str = "Unknown Genre"
     description: str = "No description provided."
+    # Original author input, separate from the generated concept description.
+    author_description: str | None = None
     category: str = "Unknown Category"
     language: str = "English"
     num_characters: int | tuple[int, int] = 0

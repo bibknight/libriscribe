@@ -2,6 +2,7 @@
 import logging
 from typing import Any, Dict
 
+from libriscribe.utils.agent_context import task_prompt
 from libriscribe.agents.agent_base import Agent
 from libriscribe.knowledge_base import ProjectKnowledgeBase
 from libriscribe.utils.llm_client import LLMClient
@@ -44,7 +45,7 @@ class ContentReviewerAgent(Agent):
         tone = pkb.tone if pkb else "Informative"
         target_audience = pkb.target_audience if pkb else "General"
 
-        prompt = f"""
+        template = """
         You are a meticulous content reviewer. Review the following chapter for:
 
         Language: {language}
@@ -67,6 +68,10 @@ class ContentReviewerAgent(Agent):
         {chapter_content}
         ---
         """
+        prompt = task_prompt("Review chapter, do not write or revise it", template, pkb=pkb,
+                             fields={"language": language, "genre": genre, "tone": tone,
+                                     "target_audience": target_audience},
+                             manuscript={"chapter_content": chapter_content})
         try:
             review_results = self.llm_client.generate_content(prompt, max_tokens=4000)
             if not isinstance(review_results, str) or not review_results.strip() or contains_reasoning(review_results):

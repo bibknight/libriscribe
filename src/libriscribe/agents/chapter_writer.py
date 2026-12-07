@@ -8,6 +8,7 @@ from typing import Optional
 
 from rich.console import Console
 
+from libriscribe.utils.agent_context import task_prompt
 from libriscribe.agents.agent_base import Agent
 from libriscribe.knowledge_base import Chapter, ProjectKnowledgeBase, Scene
 from libriscribe.narrative.graph_builder import verified_graph, chapter_source
@@ -129,6 +130,7 @@ class ChapterWriterAgent(Agent):
             if output_path is None:
                 _dir: Path = project_dir if project_dir is not None else Path(".")
                 output_path = str(_dir / f"chapter_{chapter_number}.md")
+            validate_manuscript(chapter_content, expected_scenes=[s.scene_number for s in ordered_scenes])
             save_manuscript(output_path, chapter_content)
 
             console.print(f"[green]Chapter {chapter_number} done ({len(ordered_scenes)} scenes).[/green]")
@@ -229,32 +231,17 @@ class ChapterWriterAgent(Agent):
 
         style_profile_block = format_style_profile_block(project_knowledge_base.style_profile)
 
-        scene_prompt = prompts.SCENE_PROMPT.format(
-            chapter_number=chapter_number,
-            chapter_title=chapter.title,
-            book_title=project_knowledge_base.title,
-            genre=project_knowledge_base.genre,
-            category=project_knowledge_base.category,
-            language=project_knowledge_base.language,
-            tone=project_knowledge_base.tone,
-            target_audience=project_knowledge_base.target_audience,
-            chapter_summary=chapter.summary,
-            scene_number=scene.scene_number,
-            scene_summary=scene.summary,
-            characters=", ".join(scene.characters) if scene.characters else "None specified",
-            setting=scene.setting or "None specified",
-            goal=scene.goal or "None specified",
-            emotional_beat=scene.emotional_beat or "None specified",
-            total_scenes=len(ordered_scenes),
-            style_profile_block=style_profile_block,
-        )
+        fields = dict(chapter_number=chapter_number, book_title=project_knowledge_base.title,
+                      genre=project_knowledge_base.genre, category=project_knowledge_base.category,
+                      language=project_knowledge_base.language, tone=project_knowledge_base.tone,
+                      target_audience=project_knowledge_base.target_audience,
+                      scene_number=scene.scene_number, total_scenes=len(ordered_scenes))
+        generated = dict(chapter_title=chapter.title, chapter_summary=chapter.summary,
+                         scene_summary=scene.summary, characters=", ".join(scene.characters) or "None specified",
+                         setting=scene.setting or "None specified", goal=scene.goal or "None specified",
+                         emotional_beat=scene.emotional_beat or "None specified",
+                         style_profile_block=style_profile_block, scene_title=scene_title)
 
-        # Prepend constraint blocks (invariants first, then style hints)
-        dq = project_knowledge_base.dynamic_questions
-        dq_block = ""
-        if dq:
-            dq_lines = "\n".join(f"  - {q}: {a}" for q, a in dq.items())
-            dq_block = "GENRE-SPECIFIC AUTHOR DETAILS:\n" + dq_lines
         # Task 5: Inject character profiles for scene characters
         char_profiles: list[str] = []
         for name in (scene.characters or []):
@@ -285,11 +272,15 @@ class ChapterWriterAgent(Agent):
             if wb_parts:
                 worldbuilding_block = "WORLD CONTEXT (maintain consistency):\n" + "\n".join(wb_parts)
 
-        prefix_parts = [p for p in [constraint_block, style_block, style_profile_block, dq_block, char_profiles_block, worldbuilding_block, research_block] if p]
-        if prefix_parts:
-            scene_prompt = "\n\n".join(prefix_parts) + "\n\n" + scene_prompt
-
-        scene_prompt += f"\n\nIMPORTANT: Begin the scene with the title: **{scene_title}**"
+        for key, value in (("invariant_warnings", constraint_block), ("character_profiles", char_profiles_block),
+                           ("worldbuilding", worldbuilding_block), ("research", research_block)):
+            if value:
+                generated[key] = value
+        scene_prompt = task_prompt(
+            "Write one scene", prompts.SCENE_PROMPT + "\nBegin with the scene title in {scene_title}, in bold Markdown.",
+            pkb=project_knowledge_base, fields=fields, generated=generated,
+            feedback={"prior_quality_hints": style_block} if style_block else {},
+        )
 
         scene_content = generate_manuscript(
             self.llm_client.generate_content, scene_prompt,
@@ -303,12 +294,14 @@ class ChapterWriterAgent(Agent):
             scene_content=scene_content,
             chapter_number=chapter_number,
             scene_number=scene.scene_number,
+            project_knowledge_base=project_knowledge_base,
         )
 
         return validate_manuscript(scene_content, expected_scenes=[scene.scene_number])
 
     def _maybe_rewrite_scene(
-        self, scene_content: str, chapter_number: int, scene_number: int
+        self, scene_content: str, chapter_number: int, scene_number: int,
+        project_knowledge_base: ProjectKnowledgeBase | None = None,
     ) -> str:
         """Score the scene; if below threshold, attempt one targeted rewrite. Never raises."""
         label = f"ch{chapter_number}_scene{scene_number}"
@@ -316,7 +309,7 @@ class ChapterWriterAgent(Agent):
             from libriscribe.agents.content_quality import ContentQualityAgent
 
             qa = ContentQualityAgent(self.llm_client)
-            report = qa.score_prose(scene_content, scene_label=label)
+            report = qa.score_prose(scene_content, scene_label=label, pkb=project_knowledge_base)
         except Exception:
             self.logger.exception("Quality scoring failed for %s; keeping original.", label)
             return scene_content
@@ -352,9 +345,9 @@ class ChapterWriterAgent(Agent):
         if not problem_lines:
             return scene_content
 
-        rewrite_prompt = _REWRITE_PROMPT.format(
-            problems="\n".join(problem_lines),
-            scene_content=scene_content,
+        rewrite_prompt = task_prompt(
+            "Rewrite one scene", _REWRITE_PROMPT, pkb=project_knowledge_base,
+            manuscript={"scene_content": scene_content}, feedback={"problems": "\n".join(problem_lines)},
         )
 
         try:
@@ -371,7 +364,7 @@ class ChapterWriterAgent(Agent):
             return scene_content
 
         try:
-            candidate = qa.score_prose(rewritten, scene_label=label)
+            candidate = qa.score_prose(rewritten, scene_label=label, pkb=project_knowledge_base)
         except Exception:
             self.logger.exception("Rewrite assessment failed for %s; retaining original.", label)
             candidate = None

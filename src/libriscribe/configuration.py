@@ -156,7 +156,7 @@ def load_expert_config(config_path: str) -> ExpertConfig:
 
 
 def build_project_knowledge_base(config: ExpertConfig) -> ProjectKnowledgeBase:
-    return ProjectKnowledgeBase(**config.project.model_dump())
+    return ProjectKnowledgeBase(**config.project.model_dump(), author_description=config.project.description)
 
 
 def get_recent_expert_config_path(settings: Optional[Settings] = None) -> Path:

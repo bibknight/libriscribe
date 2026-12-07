@@ -5,6 +5,7 @@ import logging
 from typing import Optional
 from pathlib import Path
 
+from libriscribe.utils.agent_context import task_prompt
 from libriscribe.utils.llm_client import LLMClient
 from libriscribe.utils import prompts_context as prompts
 from libriscribe.agents.agent_base import Agent
@@ -36,23 +37,16 @@ class WorldbuildingAgent(Agent):
             
             aspects = get_worldbuilding_aspects(project_knowledge_base.category) #Get worldbuilding dynamically
             console.print("🏔️ [cyan]Creating world details...[/cyan]")
-            prompt = prompts.WORLDBUILDING_PROMPT.format(
-                worldbuilding_aspects=aspects,
-                title=project_knowledge_base.title,
-                genre=project_knowledge_base.genre,
-                category=project_knowledge_base.category,
-                language=project_knowledge_base.language,
-                description=project_knowledge_base.description
+            fields = dict(title=project_knowledge_base.title, genre=project_knowledge_base.genre,
+                          category=project_knowledge_base.category, language=project_knowledge_base.language)
+            fields["worldbuilding_aspects"] = aspects
+            prompt = task_prompt(
+                "Generate worldbuilding details", prompts.WORLDBUILDING_PROMPT,
+                pkb=project_knowledge_base, fields=fields,
+                generated={"description": project_knowledge_base.description,
+                           "style_profile": format_style_profile_block(project_knowledge_base.style_profile),
+                           "outline": project_knowledge_base.outline},
             )
-
-            style_block = format_style_profile_block(project_knowledge_base.style_profile)
-            if style_block:
-                prompt += f"\n\n{style_block}"
-
-            dq = project_knowledge_base.dynamic_questions
-            if dq:
-                dq_lines = "\n".join(f"  - {q}: {a}" for q, a in dq.items())
-                prompt += f"\n\nGenre-specific author details:\n{dq_lines}"
 
             worldbuilding_json_str = self.llm_client.generate_content_with_json_repair(prompt, max_tokens=4000, temperature=0.7)
             if not worldbuilding_json_str:

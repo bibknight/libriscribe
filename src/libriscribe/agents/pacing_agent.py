@@ -7,12 +7,14 @@ from typing import Optional
 
 from pydantic import BaseModel, Field
 
+from libriscribe.utils.agent_context import task_prompt
 from libriscribe.agents.agent_base import Agent
 from libriscribe.knowledge_base import ProjectKnowledgeBase
 from libriscribe.utils.file_utils import extract_json_from_markdown
 from libriscribe.utils.llm_client import LLMClient
 from libriscribe.utils.assessment import save_assessment, validate_axes
 from libriscribe.narrative.graph_builder import chapter_source
+from libriscribe.utils.manuscript_integrity import validate_manuscript
 
 logger = logging.getLogger(__name__)
 
@@ -93,12 +95,13 @@ class PacingAgent(Agent):
                 text, sources[number] = chapter_source(project_dir, number)
                 if not text.strip():
                     raise ValueError(f"Chapter {number} is empty")
+                validate_manuscript(text)
                 chapters[number] = text
             combined = "".join(_CHAPTER_SEPARATOR.format(n=n) + text for n, text in chapters.items())
-            prompt = _PACING_PROMPT.format(title=project_knowledge_base.title,
-                                          genre=project_knowledge_base.genre,
-                                          language=project_knowledge_base.language,
-                                          chapter_texts=combined)
+            prompt = task_prompt("Assess manuscript pacing only", _PACING_PROMPT, pkb=project_knowledge_base,
+                                 fields={"title": project_knowledge_base.title, "genre": project_knowledge_base.genre,
+                                         "language": project_knowledge_base.language},
+                                 manuscript={"chapter_texts": combined})
             raw = self.llm_client.generate_content_with_json_repair(prompt, max_tokens=4000)
             items = validate_axes(extract_json_from_markdown(raw), PACING_AXES, "chapter_assessments")
             if any(chapter_source(project_dir, n)[1] != source for n, source in sources.items()):
