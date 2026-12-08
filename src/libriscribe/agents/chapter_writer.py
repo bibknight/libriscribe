@@ -285,6 +285,8 @@ class ChapterWriterAgent(Agent):
         scene_content = generate_manuscript(
             self.llm_client.generate_content, scene_prompt,
             scene_number=scene.scene_number, max_tokens=2000,
+            diagnostic_dir=project_knowledge_base.project_dir, diagnostic_agent="scene_writer",
+            diagnostic_client=self.llm_client,
         )
         if not scene_numbers(scene_content):
             scene_content = f"**{scene_title}**\n\n{scene_content}"
@@ -354,6 +356,8 @@ class ChapterWriterAgent(Agent):
             rewritten = generate_manuscript(
                 self.llm_client.generate_content, rewrite_prompt,
                 expected_scenes=[scene_number], max_tokens=2000,
+                diagnostic_dir=project_knowledge_base.project_dir if project_knowledge_base else None,
+                diagnostic_agent="scene_rewrite", diagnostic_client=self.llm_client,
             )
         except Exception:
             self.logger.exception("Rewrite LLM call failed for %s; keeping original.", label)

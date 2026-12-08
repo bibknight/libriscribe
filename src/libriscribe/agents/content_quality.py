@@ -10,11 +10,12 @@ from pydantic import BaseModel
 from libriscribe.utils.agent_context import task_prompt
 from libriscribe.agents.agent_base import Agent
 from libriscribe.knowledge_base import ProjectKnowledgeBase
-from libriscribe.utils.file_utils import extract_json_from_markdown
 from libriscribe.utils.assessment import prose_hash, save_assessment, validate_axes
 from libriscribe.narrative.graph_builder import chapter_source
 from libriscribe.utils.llm_client import LLMClient
 from libriscribe.utils.manuscript_integrity import validate_manuscript
+
+from libriscribe.utils.structured_output import validated_generation, strict_json
 
 logger = logging.getLogger(__name__)
 QUALITY_AXES = ("cliche_density", "show_dont_tell_ratio", "dialogue_voice_consistency",
@@ -136,12 +137,15 @@ class ContentQualityAgent(Agent):
         prompt = task_prompt("Score prose quality only", _QUALITY_PROMPT, pkb=pkb,
                              fields={"chapter_number": label}, generated={"voice_section": voice_section},
                              manuscript={"prose": prose})
-        raw = self.llm_client.generate_content_with_json_repair(prompt, max_tokens=2000)
-        items = validate_axes(extract_json_from_markdown(raw), QUALITY_AXES, "flagged_excerpts")
-        for item in items:
-            for excerpt in item["flagged_excerpts"]:
-                if len(excerpt.split()) > 40 or excerpt not in prose:
-                    raise ValueError("Quality excerpt is not an exact short quotation from the prose")
+        def validate(raw):
+            items = validate_axes(strict_json(raw), QUALITY_AXES, "flagged_excerpts")
+            for item in items:
+                for excerpt in item["flagged_excerpts"]:
+                    if len(excerpt.split()) > 40 or excerpt not in prose:
+                        raise ValueError("Quality excerpt is not an exact short quotation from the prose")
+            return items
+        items = validated_generation(self.llm_client, prompt, validate, agent="content_quality",
+                                     directory=pkb.project_dir if pkb else None, json_output=True, max_tokens=2000, temperature=0.7)
         axes = [QualityAxis(**item) for item in items]
         return QualityReport(chapter_number=label if isinstance(label, int) else 0,
                              axes=axes, overall_score=sum(a.score for a in axes) / len(axes),

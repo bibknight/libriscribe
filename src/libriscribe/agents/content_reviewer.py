@@ -7,7 +7,8 @@ from libriscribe.agents.agent_base import Agent
 from libriscribe.knowledge_base import ProjectKnowledgeBase
 from libriscribe.utils.llm_client import LLMClient
 from libriscribe.utils.file_utils import read_markdown_file
-from libriscribe.utils.manuscript_integrity import validate_manuscript, contains_reasoning, ManuscriptIntegrityError
+from libriscribe.utils.manuscript_integrity import validate_manuscript, ManuscriptIntegrityError
+from libriscribe.utils.structured_output import validated_generation, validate_review
 from rich.console import Console
 console = Console()
 logger = logging.getLogger(__name__)
@@ -61,7 +62,7 @@ class ContentReviewerAgent(Agent):
         6. **Engagement:** Does the chapter maintain reader interest for the target audience? Are there sections that drag?
         7. **Tone Consistency:** Does the writing maintain the expected {tone} tone throughout?
 
-        Provide specific examples of any issues found. Output your review in Markdown format with clear headings for each section. If no issues are found in a category, state "No issues found."
+        Provide specific examples of any issues found. Output exactly seven Markdown level-two headings in the order listed above, with the exact section names and findings under each heading. If no issues are found in a category, state "No issues found."
 
         Chapter Content:
         ---
@@ -73,9 +74,9 @@ class ContentReviewerAgent(Agent):
                                      "target_audience": target_audience},
                              manuscript={"chapter_content": chapter_content})
         try:
-            review_results = self.llm_client.generate_content(prompt, max_tokens=4000)
-            if not isinstance(review_results, str) or not review_results.strip() or contains_reasoning(review_results):
-                raise ManuscriptIntegrityError("Invalid or contaminated content review")
+            review_results = validated_generation(self.llm_client, prompt, validate_review,
+                                                  agent="content_review", directory=Path(chapter_path).parent,
+                                                  max_tokens=4000, temperature=0.7)
             return {"review": review_results}
         except ManuscriptIntegrityError:
             raise

@@ -80,6 +80,8 @@ class LLMClient:
         # Exposed as a bounded classification for workflow facades. Provider
         # details remain in local logs and are never returned to tool callers.
         self.last_failure_type: str | None = None
+        self.last_response_metadata: dict = {}
+        self.last_rejected_response: str | None = None
 
     def _get_client_for_provider(self, provider: str):
         if provider in self._client_cache:
@@ -224,6 +226,7 @@ class LLMClient:
             "empty_response",
             "invalid_json_after_repair",
             "reasoning_contamination",
+            "truncated_response",
             "provider_not_configured",
         }
 
@@ -253,6 +256,8 @@ class LLMClient:
         require_valid_json: bool = False,
     ) -> str:
         self.last_failure_type = None
+        self.last_response_metadata = {}
+        self.last_rejected_response = None
         prepared_prompt = self._prepare_prompt(prompt, language)
         if require_valid_json:
             prepared_prompt += "\n\nReturn valid JSON only, optionally in a JSON code block."
@@ -267,6 +272,9 @@ class LLMClient:
         for route_index, route in enumerate(routes):
             for attempt in range(1, 3):
                 try:
+                    self.last_response_metadata = {"provider": route.provider, "routed_model": route.model,
+                                                   "attempt": attempt, "route_index": route_index}
+                    self.last_rejected_response = None
                     response_text = self._generate_once(
                         route,
                         prepared_prompt,
@@ -282,6 +290,8 @@ class LLMClient:
                     if require_valid_json:
                         json_data = extract_json_from_markdown(response_text)
                         if json_data is None:
+                            self.last_rejected_response = response_text
+                            self.last_response_metadata["json_repair_attempted"] = True
                             repair_prompt = task_prompt(
                                 "JSON syntax repair",
                                 "Repair syntax only in {broken_json}. Preserve values and structure. "
@@ -301,6 +311,7 @@ class LLMClient:
                             ):
                                 response_text = repaired_response
                             else:
+                                self.last_rejected_response = repaired_response or self.last_rejected_response
                                 raise RecoverableLLMError(
                                     "invalid_json_after_repair",
                                     f"{route.label} returned invalid JSON after repair.",
@@ -312,10 +323,12 @@ class LLMClient:
                             route.label,
                         )
                     self.last_failure_type = None
+                    self.last_rejected_response = None
                     return response_text
                 except Exception as exc:
                     last_error = exc
                     failure_type = self._classify_exception(exc)
+                    self.last_response_metadata["failure_type"] = failure_type
                     logger.warning(
                         "LLM route %s failed on attempt %s (%s): %s",
                         route.label,
@@ -352,6 +365,29 @@ class LLMClient:
             )
         return ""
 
+    def _validated_provider_text(self, provider, model, reported_model, finish_reason, value):
+        """Reject known token-limit endings. Unknown metadata is not proof of completion."""
+        metadata = getattr(self, "last_response_metadata", {})
+        if not isinstance(metadata, dict):
+            metadata = {}
+        reason = getattr(finish_reason, "name", finish_reason)
+        if not isinstance(reason, str):
+            reason = None
+        metadata.update(provider=provider, routed_model=model,
+                        reported_model=reported_model if isinstance(reported_model, str) else None,
+                        finish_reason=reason)
+        self.last_response_metadata = metadata
+        try:
+            text = _final_text(value)
+        except RecoverableLLMError:
+            # Preserve only the rejected content field, never a separate reasoning field.
+            self.last_rejected_response = value if isinstance(value, str) else None
+            raise
+        if reason and reason.lower().split(".")[-1] in {"length", "max_tokens", "max_output_tokens", "model_length", "token_limit"}:
+            self.last_rejected_response = text
+            raise RecoverableLLMError("truncated_response", "Provider reported a token-limit termination.")
+        return text
+
     def _generate_once(
         self,
         route: ModelRoute,
@@ -373,7 +409,9 @@ class LLMClient:
                 max_tokens=max_tokens,
                 temperature=temperature,
             )
-            content = _final_text(response.choices[0].message.content)
+            choice = response.choices[0]
+            content = self._validated_provider_text(provider, model, getattr(response, "model", None),
+                                                    getattr(choice, "finish_reason", None), choice.message.content)
             self._log_usage(provider, model, prompt, content)
             return content
 
@@ -386,7 +424,8 @@ class LLMClient:
                 messages=[{"role": "user", "content": user_content(prompt)}],
                 **system_kwargs(prompt),
             )
-            text_content = _final_text(response.content)
+            text_content = self._validated_provider_text(provider, model, getattr(response, "model", None),
+                                                         getattr(response, "stop_reason", None), response.content)
             self._log_usage(provider, model, prompt, text_content)
             return text_content
 
@@ -405,7 +444,10 @@ class LLMClient:
                     ),
                 ),
             )
-            text_response = _final_text(response.text)
+            candidates = getattr(response, "candidates", None)
+            reason = getattr(candidates[0], "finish_reason", None) if isinstance(candidates, (list, tuple)) and candidates else None
+            text_response = self._validated_provider_text(provider, model, getattr(response, "model_version", None),
+                                                          reason, response.text)
             self._log_usage(provider, model, prompt, text_response)
             return text_response
 
@@ -427,7 +469,10 @@ class LLMClient:
                 timeout=120,
             )
             response.raise_for_status()
-            content = _final_text(response.json()["choices"][0]["message"]["content"])
+            payload = response.json()
+            choice = payload["choices"][0]
+            content = self._validated_provider_text(provider, model, payload.get("model"),
+                                                    choice.get("finish_reason"), choice["message"]["content"])
             self._log_usage(provider, model, prompt, content)
             return content
 
@@ -449,7 +494,10 @@ class LLMClient:
                 timeout=120,
             )
             response.raise_for_status()
-            content = _final_text(response.json()["choices"][0]["message"]["content"])
+            payload = response.json()
+            choice = payload["choices"][0]
+            content = self._validated_provider_text(provider, model, payload.get("model"),
+                                                    choice.get("finish_reason"), choice["message"]["content"])
             self._log_usage(provider, model, prompt, content)
             return content
 
@@ -469,7 +517,8 @@ class LLMClient:
                 accept="application/json",
             )
             response_body = json.loads(response["body"].read())
-            content = _final_text(response_body["content"])
+            content = self._validated_provider_text(provider, model, response_body.get("model"),
+                                                    response_body.get("stop_reason"), response_body["content"])
             self._log_usage(provider, model, prompt, content)
             return content
 
@@ -484,7 +533,9 @@ class LLMClient:
                 max_tokens=max_tokens,
                 temperature=temperature,
             )
-            content = _final_text(response.choices[0].message.content)
+            choice = response.choices[0]
+            content = self._validated_provider_text(provider, model, getattr(response, "model", None),
+                                                    getattr(choice, "finish_reason", None), choice.message.content)
             self._log_usage(provider, model, prompt, content)
             return content
 

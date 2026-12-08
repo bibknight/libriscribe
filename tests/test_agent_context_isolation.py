@@ -24,6 +24,7 @@ from libriscribe.utils.agent_context import ScopedPrompt, author_requirements, c
 from libriscribe.utils.llm_client import LLMClient
 from libriscribe.utils.manuscript_integrity import ManuscriptIntegrityError, generate_manuscript, validate_manuscript
 from libriscribe.utils.model_routing import ModelRoute
+from libriscribe.utils.structured_output import REVIEW_SECTIONS
 
 PREMISE = 'Adrian Mercer personally authored the detention assessment. No forged signature.'
 ANSWERS = {'q3': 'Helena Voss; Daniel Shaw; Evelyn Shaw; deadline 72 hours.'}
@@ -213,7 +214,8 @@ def test_planning_agents_use_separate_author_and_generated_context(kb, agent_cla
 
 def test_chapter_outline_author_context(kb):
     llm = Mock(); llm.generate_content.return_value = ''
-    OutlinerAgent(llm).execute(kb)
+    with pytest.raises(ValueError):
+        OutlinerAgent(llm).execute(kb)
     p = llm.generate_content.call_args.args[0]
     assert context(p, 'author_requirements')['original_premise'] == PREMISE
     assert context(p, 'generated_reference')['description'] == DRIFT
@@ -241,7 +243,7 @@ def test_writer_separates_generated_outline_and_quality_feedback(kb):
 
 
 def test_reviewer_only_gets_assigned_review_task(kb):
-    llm = Mock(); llm.generate_content.return_value = '## Clarity\nNo issues found.'
+    llm = Mock(); llm.generate_content.return_value = '\n'.join(f'## {section}\nNo issues found.' for section in REVIEW_SECTIONS)
     ContentReviewerAgent(llm).execute(str(kb.project_dir / 'chapter_1.md'), kb)
     p = llm.generate_content.call_args.args[0]
     assert 'Review chapter, do not write or revise it' in p.system_instruction
@@ -250,7 +252,7 @@ def test_reviewer_only_gets_assigned_review_task(kb):
 
 
 def test_editor_feedback_is_advisory_and_uses_in_memory_author_context(kb):
-    llm = Mock(); llm.generate_content.side_effect = ['## Clarity\nConsider a shorter sentence.', PROSE]
+    llm = Mock(); llm.generate_content.side_effect = ['\n'.join(f'## {section}\nConsider a shorter sentence.' for section in REVIEW_SECTIONS), PROSE]
     EditorAgent(llm).execute(kb, 1, pacing_guidance=INJECTION, quality_guidance='Improve prose')
     review, edit = [c.args[0] for c in llm.generate_content.call_args_list]
     assert context(review, 'author_requirements')['original_premise'] == PREMISE

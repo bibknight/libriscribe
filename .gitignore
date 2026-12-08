@@ -17,3 +17,6 @@ llm_usage.jsonl
 .ruff_cache/
 .DS_Store
 .libriscribe_last_config.json
+
+# Local rejected responses may contain private manuscript text.
+.diagnostics/

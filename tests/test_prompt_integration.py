@@ -40,7 +40,9 @@ def test_production_editor_uses_project_prompt_override(tmp_path: Path) -> None:
     chapter_path.write_text("# Chapter 1\n\nDraft.", encoding="utf-8")
 
     llm = Mock()
-    llm.generate_content.side_effect = ["Review feedback", "# Chapter 1\n\nRevised."]
+    from libriscribe.utils.structured_output import REVIEW_SECTIONS
+    review = "\n".join(f"## {section}\nNo issues found." for section in REVIEW_SECTIONS)
+    llm.generate_content.side_effect = [review, "# Chapter 1\n\nRevised."]
     agent = EditorAgent(llm)
     agent.prompt_loader = PromptLoader(tmp_path / "prompts")
     pkb = ProjectKnowledgeBase(

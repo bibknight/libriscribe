@@ -110,7 +110,8 @@ def validate_manuscript(text: str, *, expected_scenes: list[int] | None = None,
 
 def generate_manuscript(generate: Callable[..., str], prompt: str, *,
                         expected_scenes: list[int] | None = None,
-                        scene_number: int | None = None, **kwargs) -> str:
+                        scene_number: int | None = None, diagnostic_dir=None,
+                        diagnostic_agent: str = "manuscript", diagnostic_client=None, **kwargs) -> str:
     """Retry one rejected response; do not pass the rejected material downstream."""
     instruction = "\n\nReturn only complete manuscript prose, with required headings. No analysis, prompts, summaries, or editorial commentary."
     for attempt in range(2):
@@ -123,6 +124,9 @@ def generate_manuscript(generate: Callable[..., str], prompt: str, *,
                 raise ManuscriptIntegrityError("input prompt echoed in response")
             return validate_manuscript(response, expected_scenes=expected_scenes, scene_number=scene_number)
         except ManuscriptIntegrityError as exc:
+            if diagnostic_dir:
+                from libriscribe.utils.structured_output import record_rejection
+                record_rejection(diagnostic_dir, diagnostic_agent, attempt + 1, response, exc, diagnostic_client)
             if attempt:
                 raise
             instruction += f"\nPrevious response rejected: {exc}. Regenerate the complete prose."

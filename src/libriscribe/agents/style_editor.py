@@ -52,7 +52,9 @@ class StyleEditorAgent(Agent):
         try:
             revised_text = generate_manuscript(
                 self.llm_client.generate_content, prompt,
-                expected_scenes=scene_numbers(chapter_content), max_tokens=32000,
+                expected_scenes=scene_numbers(chapter_content),
+                diagnostic_dir=project_knowledge_base.project_dir, diagnostic_agent="style_editor",
+                diagnostic_client=self.llm_client, max_tokens=32000,
             )
             save_manuscript(revised_path, revised_text)
             console.print(f"[green]✅ Style improvements applied to Chapter {chapter_number}![/green]")

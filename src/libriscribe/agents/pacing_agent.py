@@ -10,11 +10,11 @@ from pydantic import BaseModel, Field
 from libriscribe.utils.agent_context import task_prompt
 from libriscribe.agents.agent_base import Agent
 from libriscribe.knowledge_base import ProjectKnowledgeBase
-from libriscribe.utils.file_utils import extract_json_from_markdown
 from libriscribe.utils.llm_client import LLMClient
 from libriscribe.utils.assessment import save_assessment, validate_axes
 from libriscribe.narrative.graph_builder import chapter_source
 from libriscribe.utils.manuscript_integrity import validate_manuscript
+from libriscribe.utils.structured_output import validated_generation, strict_json
 
 logger = logging.getLogger(__name__)
 
@@ -102,8 +102,9 @@ class PacingAgent(Agent):
                                  fields={"title": project_knowledge_base.title, "genre": project_knowledge_base.genre,
                                          "language": project_knowledge_base.language},
                                  manuscript={"chapter_texts": combined})
-            raw = self.llm_client.generate_content_with_json_repair(prompt, max_tokens=4000)
-            items = validate_axes(extract_json_from_markdown(raw), PACING_AXES, "chapter_assessments")
+            items = validated_generation(self.llm_client, prompt,
+                                         lambda raw: validate_axes(strict_json(raw), PACING_AXES, "chapter_assessments"),
+                                         agent="pacing", directory=project_dir, json_output=True, max_tokens=4000, temperature=0.7)
             if any(chapter_source(project_dir, n)[1] != source for n, source in sources.items()):
                 raise ValueError("Chapter changed during pacing assessment")
             axes = [PacingAxis(**item) for item in items]

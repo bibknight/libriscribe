@@ -86,10 +86,10 @@ def test_exact_quote_accepted(setup):
 def test_rewrite_assessed_before_acceptance(candidate_score, accepted, setup):
     _, llm, _ = setup
     llm.generate_content.return_value = REWRITE
-    llm.generate_content_with_json_repair.side_effect = [response(), response(candidate_score)]
+    llm.generate_content_with_json_repair.side_effect = [response(), response(candidate_score)] + ([response(None)] if candidate_score is None else [])
     result = ChapterWriterAgent(llm)._maybe_rewrite_scene(PROSE, 1, 1)
     assert result == (REWRITE if accepted else PROSE)
-    assert llm.generate_content_with_json_repair.call_count == 2
+    assert llm.generate_content_with_json_repair.call_count == (3 if candidate_score is None else 2)
     assert REWRITE in llm.generate_content_with_json_repair.call_args.args[0]
 
 

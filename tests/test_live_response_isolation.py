@@ -123,7 +123,8 @@ def test_legitimate_review_headings_allowed(tmp_path):
     draft = tmp_path / 'chapter_1.md'
     draft.write_text(PROSE, encoding='utf-8')
     llm = Mock()
-    review = '## Internal Consistency\nNo issues found.\n## Clarity\nNo issues found.'
+    from libriscribe.utils.structured_output import REVIEW_SECTIONS
+    review = '\n'.join(f'## {section}\nNo issues found.' for section in REVIEW_SECTIONS)
     llm.generate_content.return_value = review
     assert ContentReviewerAgent(llm).execute(str(draft)) == {'review': review}
 

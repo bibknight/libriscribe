@@ -328,58 +328,19 @@ def save_project_data():
 
 def generate_questions_with_llm(category: str, genre: str) -> dict[str, str]:
     """Generates genre-specific questions with improved error handling."""
-    prompt = f"""
-    Generate a list of 5-7 KEY questions that would help develop a {category} {genre} book.
-    Format your response as a JSON object where keys are question IDs and values are the questions.
-
-    For example:
-    {{
-        "q1": "What is the central conflict of your story?",
-        "q2": "Who is the main antagonist?",
-        "q3": "What is the world's primary magic system?"
-    }}
-
-    Return ONLY valid JSON, nothing else.
-    """
-
+    from libriscribe.utils.agent_context import task_prompt
+    from libriscribe.utils.structured_output import validated_generation, parse_questions
+    prompt = task_prompt("Generate genre questions", "Generate 5-7 distinct questions for a {category} {genre} book. Return only a JSON object with consecutive q1 through q5, q6 or q7 keys, and question strings ending in a question mark.", fields={"category": category, "genre": genre})
     llm_client = project_manager.llm_client
     if llm_client is None:
         console.print("[red]LLM is not selected[/red]")
         return {}
-
     try:
-        response = llm_client.generate_content(prompt, max_tokens=500)
-
-        # Clean the response - find JSON content
-        response = response.strip()
-        # Look for JSON between curly braces if there's other text
-        if "{" in response and "}" in response:
-            start = response.find("{")
-            end = response.rfind("}") + 1
-            json_str = response[start:end]
-        else:
-            json_str = response
-
-        try:
-            questions = json.loads(json_str)
-            if isinstance(questions, dict):
-                return {str(key): str(value) for key, value in questions.items()}
-            raise json.JSONDecodeError("Expected object", json_str, 0)
-        except json.JSONDecodeError:
-            # If it fails, create a minimal set of questions as fallback
-            console.print(
-                "[yellow]Could not parse LLM response. Using default questions.[/yellow]"
-            )
-            return {
-                "q1": f"What key themes do you want to explore in your {genre} story?",
-                "q2": "Who is your favorite character and why?",
-                "q3": "What makes your story unique compared to similar works?",
-            }
-    except Exception as e:
-        logger.error(f"Error generating questions: {e}")
-        console.print(
-            "[yellow]Error generating custom questions. Using defaults.[/yellow]"
-        )
+        return validated_generation(llm_client, prompt, parse_questions, agent="genre_questions",
+                                    directory=project_manager.project_dir, json_output=True, max_tokens=800)
+    except Exception:
+        logger.warning("Genre questions degraded: using default questions", exc_info=True)
+        console.print("[yellow]Custom questions failed validation. Using default questions (degraded).[/yellow]")
         return {
             "q1": f"What key themes do you want to explore in your {genre} story?",
             "q2": "Who is your favorite character and why?",

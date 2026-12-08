@@ -81,6 +81,8 @@ class EditorAgent(Agent):
             revised_chapter = generate_manuscript(
                 self.llm_client.generate_content, prompt,
                 expected_scenes=scene_numbers(chapter_content),
+                diagnostic_dir=project_knowledge_base.project_dir, diagnostic_agent="editor",
+                diagnostic_client=self.llm_client,
                 max_tokens=max_tokens, temperature=temperature,
             )
             revised_chapter_path = output_path or str(Path(project_knowledge_base.project_dir) / f"chapter_{chapter_number}_revised.md")
